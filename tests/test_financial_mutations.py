@@ -1,42 +1,97 @@
 """Contratos de autorização, validação financeira e confirmação HTMX."""
 
-import inspect
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import pytest
+from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.http import HttpResponseRedirect
-from django.test import RequestFactory, override_settings
+from django.test import Client, RequestFactory, override_settings
+from django.urls import reverse
+from django.utils import timezone
 
+from accounts.models import AccountOwner
+from accounts.services import save_function_permissions
+from banking.models import FinancialAccount, FinancialInstitution
 from core import views as core_views
 from core.domain.finance import (
+    CALC_DIVIDE,
+    ENTRY_TYPE_EXPENSE,
+    ENTRY_TYPE_INCOME,
+    OPERATION_RECURRING,
     OPERATION_SCOPE_ALL,
     OPERATION_SCOPE_CURRENT_FUTURE,
     OPERATION_SCOPE_SINGLE,
-    STATUS_PENDING,
+    OPERATION_SINGLE,
     STATUS_PROJECTED,
     STATUS_REALIZED,
     VIEW_ALL,
     VIEW_PROJECTED,
 )
+from core.domain.identity import USER_TYPE_ADMINISTRATOR, USER_TYPE_USER
 from core.htmx import HtmxAuthenticationMiddleware
+from core.models import AuditLog
 from core.services import audit_request_context, log_audit_event
 from transactions import services, views
+from transactions.models import AccountMonthClose, BankOperation, CashFlowCategory, CashFlowEntry
 
 
-def test_close_month_cross_owner_does_not_create_close():
-    account = SimpleNamespace(id=41)
+@pytest.fixture
+def cenario_financeiro(db):
+    """Objetos persistidos para os contratos de mutação deste módulo."""
+    user = get_user_model().objects.create_user(
+        username="mutacoes-financeiras", password="senha-so-de-teste",
+        user_type=USER_TYPE_ADMINISTRATOR,
+    )
+    owner = AccountOwner.objects.create(name="Titular das mutações")
+    institution = FinancialInstitution.objects.create(
+        institution_name="Banco das mutações", institution_type="Banco",
+    )
+    account = FinancialAccount.objects.create(
+        owner=owner, institution=institution, account_name="Conta das mutações",
+        initial_balance=Decimal("100.00"), initial_balance_date=date(2025, 12, 31),
+    )
+    category = CashFlowCategory.objects.create(category_name="Categoria das mutações")
+    client = Client()
+    client.force_login(user)
+    return {"user": user, "owner": owner, "account": account,
+            "category": category, "client": client}
 
-    with (
-        patch("transactions.services.can_access_account", return_value=False),
-        patch("transactions.services.AccountMonthClose.objects.create") as create,
-        pytest.raises(ValueError, match="Acesso negado"),
-    ):
-        services.close_month.__wrapped__(account, 2026, 8, Decimal("10.00"), object())
 
-    create.assert_not_called()
+def _entrada_persistida(cenario, **extras):
+    campos = {
+        "account": cenario["account"], "category": cenario["category"],
+        "entry_type": ENTRY_TYPE_EXPENSE, "description": "Lançamento persistido",
+        "entry_amount": Decimal("10.00"), "due_date": date(2026, 8, 1),
+        "status": STATUS_PROJECTED, "operation_type": OPERATION_SINGLE,
+    }
+    campos.update(extras)
+    return CashFlowEntry.objects.create(**campos)
+
+
+def _mensagens(response):
+    return [str(message) for message in get_messages(response.wsgi_request)]
+
+
+@pytest.mark.django_db
+def test_close_month_cross_owner_does_not_create_close(cenario_financeiro):
+    user = get_user_model().objects.create_user(
+        username="fechamento-sem-escopo", password="senha-so-de-teste",
+        user_type=USER_TYPE_USER,
+    )
+    save_function_permissions(user, {"settings.monthly_close.manage"})
+    client = Client()
+    client.force_login(user)
+    response = client.post(reverse("core:settings_close_month"), {
+        "account_id": cenario_financeiro["account"].id, "year": 2020, "month": 8,
+    })
+
+    assert response.status_code == 302
+    assert any("Acesso negado" in message for message in _mensagens(response))
+    assert not AccountMonthClose.objects.filter(account=cenario_financeiro["account"]).exists()
+    assert AuditLog.objects.filter(entity_name="account_month_close", result="failure").exists()
 
 
 def test_monthly_close_form_accounts_obeys_the_selected_list_filter():
@@ -79,58 +134,64 @@ def test_monthly_close_redirect_uses_filters_from_the_post_url_as_fallback():
     )
 
 
-def test_reopen_month_cross_owner_does_not_load_or_change_close():
-    account = SimpleNamespace(id=42)
+@pytest.mark.django_db
+def test_reopen_month_cross_owner_does_not_change_close(cenario_financeiro):
+    account = cenario_financeiro["account"]
+    close = AccountMonthClose.objects.create(
+        account=account, year=2020, month=8, closing_balance=Decimal("77.00"),
+        closed_at=timezone.now(), closed_by_user=cenario_financeiro["user"],
+    )
+    user = get_user_model().objects.create_user(
+        username="reabertura-sem-escopo", password="senha-so-de-teste",
+        user_type=USER_TYPE_USER,
+    )
+    save_function_permissions(user, {"settings.monthly_close.manage"})
+    client = Client()
+    client.force_login(user)
+    response = client.post(reverse("core:settings_reopen_month"), {
+        "account_id": account.id, "year": close.year, "month": close.month,
+        "reason": "tentativa fora do escopo",
+    })
 
-    with (
-        patch("transactions.services.can_access_account", return_value=False),
-        patch("transactions.services.AccountMonthClose.objects.select_for_update") as lock,
-        pytest.raises(ValueError, match="Acesso negado"),
-    ):
-        services.reopen_month.__wrapped__(account, 2026, 8, "ajuste", object())
-
-    lock.assert_not_called()
+    assert response.status_code == 302
+    assert any("Acesso negado" in message for message in _mensagens(response))
+    close.refresh_from_db()
+    assert close.active is True
+    assert close.reopen_reason == ""
+    assert close.reopened_at is None
+    assert AuditLog.objects.filter(entity_name="account_month_close", result="failure").exists()
 
 
 @pytest.mark.parametrize("amount", [Decimal("0"), Decimal("-1.00")])
-def test_realized_amount_zero_or_negative_is_rejected(amount):
-    entry = SimpleNamespace(
-        status=STATUS_PENDING,
-        due_date=date(2026, 8, 1),
-        account=SimpleNamespace(id=1),
-        entry_amount=Decimal("10.00"),
-        bank_operation_id=None,
-        save=Mock(),
+@pytest.mark.django_db
+def test_realized_amount_zero_or_negative_is_rejected(cenario_financeiro, amount):
+    entry = _entrada_persistida(cenario_financeiro, due_date=date(2020, 8, 1))
+    response = cenario_financeiro["client"].post(
+        reverse("transactions:mark_realized", args=[entry.id]),
+        {"realized_date": date(2020, 8, 1).isoformat(), "realized_amount": str(amount)},
     )
 
-    with (
-        patch("transactions.services.validate_month_not_closed"),
-        patch("transactions.services.transfer_counterparty", return_value=None),
-        pytest.raises(ValueError, match="positivo"),
-    ):
-        services.realize_transaction.__wrapped__(entry, realized_amount=amount)
-
-    entry.save.assert_not_called()
+    assert response.status_code == 302
+    assert any("positivo" in message for message in _mensagens(response))
+    entry.refresh_from_db()
+    assert entry.status == STATUS_PROJECTED
+    assert entry.realized_amount is None
+    assert entry.realized_date is None
 
 
-def test_realized_amount_none_uses_planned_amount_without_truthiness_fallback():
-    entry = SimpleNamespace(
-        status=STATUS_PENDING,
-        due_date=date(2026, 8, 1),
-        account=SimpleNamespace(id=1),
-        entry_amount=Decimal("10.00"),
-        bank_operation_id=None,
-        save=Mock(),
+@pytest.mark.django_db
+def test_realized_amount_none_uses_planned_amount_without_truthiness_fallback(cenario_financeiro):
+    entry = _entrada_persistida(cenario_financeiro, due_date=date(2020, 8, 1))
+    response = cenario_financeiro["client"].post(
+        reverse("transactions:mark_realized", args=[entry.id]),
+        {"realized_date": date(2020, 8, 1).isoformat()},
     )
 
-    with (
-        patch("transactions.services.validate_month_not_closed"),
-        patch("transactions.services.transfer_counterparty", return_value=None),
-    ):
-        services.realize_transaction.__wrapped__(entry, realized_amount=None)
-
+    assert response.status_code == 302
+    entry.refresh_from_db()
+    assert entry.status == STATUS_REALIZED
     assert entry.realized_amount == Decimal("10.00")
-    entry.save.assert_called_once()
+    assert entry.realized_date == date(2020, 8, 1)
 
 
 @pytest.mark.parametrize("amount", [Decimal("0"), Decimal("-1.00")])
@@ -165,31 +226,47 @@ def test_transaction_payload_rejects_realized_without_date():
         services._validate_common_payload(request, Decimal("10.00"), 1)
 
 
-def test_current_future_mutation_requires_signed_confirmation():
-    entry = SimpleNamespace(id=77)
-    request = SimpleNamespace(
-        account_id=1,
-        category_id=1,
-        entry_type="despesa",
-        description="teste",
-        entry_amount=Decimal("10.00"),
-        installments=1,
-        due_date=date(2026, 8, 1),
-        calc_mode="repeat",
-        is_recurring=False,
-        status=STATUS_PENDING,
-        realized_date=None,
-        realized_amount=None,
-        counterparty_account_id=None,
+@pytest.mark.django_db
+def test_current_future_mutation_requires_signed_confirmation(cenario_financeiro):
+    entries = services.create_transaction_batch(
+        services.TransactionRequest(
+            account_id=cenario_financeiro["account"].id,
+            category_id=cenario_financeiro["category"].id,
+            entry_type=ENTRY_TYPE_EXPENSE,
+            description="Lançamento parcelado persistido",
+            entry_amount=Decimal("20.00"),
+            installments=2,
+            due_date=date.today() + timedelta(days=30),
+            calc_mode=CALC_DIVIDE,
+            status=STATUS_PROJECTED,
+        ),
+        user=cenario_financeiro["user"],
+    )
+    entry = entries[0]
+    operation = entry.bank_operation
+    response = cenario_financeiro["client"].post(
+        reverse("transactions:transaction_edit", args=[entry.id]),
+        {
+            "account_id": cenario_financeiro["account"].id,
+            "category_id": cenario_financeiro["category"].id,
+            "entry_type": ENTRY_TYPE_EXPENSE,
+            "description": "Descrição alterada sem confirmação",
+            "entry_amount": "20.00",
+            "installments": "2",
+            "due_date": entry.due_date.isoformat(),
+            "calc_mode": "repeat",
+            "status": STATUS_PROJECTED,
+            "operation_scope": OPERATION_SCOPE_CURRENT_FUTURE,
+        },
     )
 
-    with (
-        patch("transactions.services.operation_entries", return_value=[]),
-        pytest.raises(ValueError, match="Confirme explicitamente"),
-    ):
-        services.update_transaction_operation.__wrapped__(
-            entry, request, OPERATION_SCOPE_CURRENT_FUTURE, None
-        )
+    assert response.status_code == 302
+    assert any("Confirme explicitamente" in message for message in _mensagens(response))
+    for installment in entries:
+        installment.refresh_from_db()
+        assert installment.description == "Lançamento parcelado persistido"
+        assert installment.entry_amount == Decimal("10.00")
+    assert CashFlowEntry.objects.filter(bank_operation=operation).count() == 2
 
 
 def _group_entry(entry_id, installment):
@@ -222,21 +299,23 @@ def test_grouped_operation_scope_rejects_missing_or_invalid_value(raw):
 
 
 @pytest.mark.parametrize("payload", [{}, {"operation_scope": "unexpected"}])
-def test_delete_view_returns_400_for_missing_or_invalid_group_scope(payload):
-    request = RequestFactory().post("/transaction/delete/1/", data=payload)
-    request.user = SimpleNamespace()
-    entry = _group_entry(1, 1)
-    queryset = Mock()
-    queryset.select_related.return_value.first.return_value = entry
-
-    with (
-        patch("transactions.views.CashFlowEntry.objects.filter", return_value=queryset),
-        patch("transactions.views.access.can_access_entry", return_value=True),
-        patch("transactions.views._log_failed_transaction_action"),
-    ):
-        response = inspect.unwrap(views.transaction_delete)(request, 1)
+@pytest.mark.django_db
+def test_delete_view_returns_400_for_missing_or_invalid_group_scope(cenario_financeiro, payload):
+    operation = BankOperation.objects.create(
+        operation_key="mutacao-delete-sem-escopo", operation_type=OPERATION_RECURRING,
+    )
+    entry = _entrada_persistida(
+        cenario_financeiro, operation_type=OPERATION_RECURRING,
+        is_recurring=True, bank_operation=operation,
+    )
+    response = cenario_financeiro["client"].post(
+        reverse("transactions:transaction_delete", args=[entry.id]), payload,
+    )
 
     assert response.status_code == 400
+    assert CashFlowEntry.objects.filter(pk=entry.pk).exists()
+    entry.refresh_from_db()
+    assert entry.entry_amount == Decimal("10.00")
 
 
 def test_simple_operation_without_scope_is_explicitly_single():
@@ -271,42 +350,35 @@ def test_divided_installments_absorb_rounding_remainder_in_last_entry():
     assert sum(amounts) == Decimal("100.00")
 
 
-def test_projection_balance_is_canonical_regardless_of_status_filter():
+@pytest.mark.django_db
+def test_projection_balance_is_canonical_regardless_of_status_filter(cenario_financeiro):
     from reports import services as report_services
 
-    category = SimpleNamespace(is_internal=False, kind="gerencial")
-    realized_income = SimpleNamespace(
-        status=STATUS_REALIZED, entry_type="receita", entry_amount=Decimal("100.00"),
-        realized_amount=Decimal("100.00"), due_date=date(2026, 8, 1),
-        realized_date=date(2026, 8, 1), category=category,
+    _entrada_persistida(
+        cenario_financeiro, entry_type=ENTRY_TYPE_INCOME, description="Receita realizada",
+        entry_amount=Decimal("100.00"), due_date=date(2026, 8, 1),
+        status=STATUS_REALIZED, realized_amount=Decimal("100.00"),
+        realized_date=date(2026, 8, 1),
     )
-    planned_expense = SimpleNamespace(
-        status=STATUS_PROJECTED, entry_type="despesa", entry_amount=Decimal("20.00"),
-        realized_amount=None, due_date=date(2026, 8, 2), realized_date=None, category=category,
+    _entrada_persistida(
+        cenario_financeiro, description="Despesa prevista", entry_amount=Decimal("20.00"),
+        due_date=date(2026, 8, 2),
     )
-    planned_income = SimpleNamespace(
-        status=STATUS_PROJECTED, entry_type="receita", entry_amount=Decimal("10.00"),
-        realized_amount=None, due_date=date(2026, 9, 1), realized_date=None, category=category,
+    _entrada_persistida(
+        cenario_financeiro, entry_type=ENTRY_TYPE_INCOME, description="Receita prevista",
+        entry_amount=Decimal("10.00"), due_date=date(2026, 9, 1),
     )
 
-    def entries(_account_ids, _start, _end, mode):
-        return [realized_income, planned_expense, planned_income] if mode == VIEW_ALL else [planned_expense, planned_income]
+    account_id = cenario_financeiro["account"].id
+    projected = report_services.projection_months_between(
+        [account_id], date(2026, 8, 1), date(2026, 9, 1), VIEW_PROJECTED
+    )
+    all_statuses = report_services.projection_months_between(
+        [account_id], date(2026, 8, 1), date(2026, 9, 1), VIEW_ALL
+    )
 
-    with (
-        patch("reports.services.entries_for_period", side_effect=entries),
-        patch("reports.services.decimal_balance_before", return_value=Decimal("0.00")),
-        patch("reports.services.FinancialAccount.objects.filter") as account_query,
-    ):
-        account_query.return_value.values_list.return_value = [(1, date(2025, 12, 31))]
-        projected = report_services.projection_months_between(
-            [1], date(2026, 8, 1), date(2026, 9, 1), VIEW_PROJECTED
-        )
-        all_statuses = report_services.projection_months_between(
-            [1], date(2026, 8, 1), date(2026, 9, 1), VIEW_ALL
-        )
-
-    assert [month["saldo"] for month in projected] == [Decimal("80.00"), Decimal("90.00")]
-    assert [month["saldo"] for month in all_statuses] == [Decimal("80.00"), Decimal("90.00")]
+    assert [month["saldo"] for month in projected] == [Decimal("180.00"), Decimal("190.00")]
+    assert [month["saldo"] for month in all_statuses] == [Decimal("180.00"), Decimal("190.00")]
 
 
 def test_htmx_expired_session_redirects_to_login_page():
@@ -353,24 +425,26 @@ def test_audit_context_accepts_forwarded_header_only_from_trusted_proxy():
     assert context.request_id == "req-123"
 
 
-def test_log_audit_event_persists_request_context_and_minimal_summary():
-    request = RequestFactory().post("/transactions/", REMOTE_ADDR="127.0.0.1")
-    request.user = SimpleNamespace(id=12, is_authenticated=True, get_username=lambda: "operador")
+@pytest.mark.django_db
+def test_log_audit_event_persists_request_context_and_minimal_summary(cenario_financeiro):
+    request = RequestFactory().post(
+        "/transactions/", {"password": "segredo-sintetico-nao-registrar"},
+        REMOTE_ADDR="127.0.0.1", HTTP_X_REQUEST_ID="audit-mutacao-123",
+    )
+    request.user = cenario_financeiro["user"]
+    log_audit_event(
+        "cash_flow_entry", 99, "delete",
+        request_context=audit_request_context(request), result="failure",
+        summary="Operação recusada pela validação do servidor.",
+    )
 
-    with patch("core.models.AuditLog.objects.create") as create:
-        log_audit_event(
-            "cash_flow_entry",
-            99,
-            "delete",
-            request_context=audit_request_context(request),
-            result="failure",
-            summary="Operação recusada pela validação do servidor.",
-        )
-
-    kwargs = create.call_args.kwargs
-    assert kwargs["actor_id"] == 12
-    assert kwargs["actor_name"] == "operador"
-    assert kwargs["client_ip"] == "127.0.0.1"
-    assert kwargs["proxy_ip"] is None
-    assert kwargs["result"] == "failure"
-    assert kwargs["summary"] == "Operação recusada pela validação do servidor."
+    event = AuditLog.objects.get(entity_name="cash_flow_entry", entity_id="99", action="delete")
+    assert event.user_id == cenario_financeiro["user"].id
+    assert event.actor_id == cenario_financeiro["user"].id
+    assert event.actor_name == cenario_financeiro["user"].get_username()
+    assert event.client_ip == "127.0.0.1"
+    assert event.proxy_ip is None
+    assert event.request_id == "audit-mutacao-123"
+    assert event.result == "failure"
+    assert event.summary == "Operação recusada pela validação do servidor."
+    assert "segredo-sintetico-nao-registrar" not in str(event.__dict__)

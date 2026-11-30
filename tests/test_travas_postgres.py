@@ -9,7 +9,8 @@ libera quando a segunda já esperou ou terminou.
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date
 from decimal import Decimal
-from threading import Event
+from threading import Barrier, Event
+from time import monotonic, sleep
 
 import pytest
 from django.db import connection, connections, transaction
@@ -18,11 +19,23 @@ from test_gestao_persistida import cenario as cenario  # noqa: F401
 
 from accounts.login_lockout import register_failed_login_attempt
 from accounts.models import LoginLockout
+from accounts.services import save_transfer_destination_accesses
 from bank_statements import reconciliation
-from bank_statements.models import LINE_STATUS_IGNORED, BankStatementLine
-from core.domain.finance import ENTRY_TYPE_EXPENSE, STATUS_PROJECTED, STATUS_REALIZED
+from bank_statements.models import (
+    LINE_STATUS_IGNORED,
+    LINE_STATUS_RECONCILED,
+    BankStatementImport,
+    BankStatementLine,
+)
+from core.domain.finance import (
+    CATEGORY_KIND_TRANSFER,
+    ENTRY_TYPE_EXPENSE,
+    STATUS_PENDING,
+    STATUS_PROJECTED,
+    STATUS_REALIZED,
+)
 from core.services import update_recurring_projection_settings
-from transactions.models import CashFlowEntry
+from transactions.models import CashFlowCategory, CashFlowEntry
 from transactions.services import TransactionRequest, create_transaction_batch, realize_transaction
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -109,6 +122,156 @@ def test_desfazer_importacao_espera_a_conciliacao_em_andamento_e_a_desfaz(cenari
     assert desfeitas == 1
     assert total_de_linhas == 2
     assert not BankStatementLine.objects.filter(pk=linha.pk).exists()
+
+
+@pytest.mark.parametrize(
+    ("primeira_acao", "segunda_acao"),
+    [("linha", "linha"), ("lote", "lote"), ("linha", "lote")],
+)
+def test_desfazer_conciliacoes_das_duas_pontas_nao_gera_deadlock(
+    cenario, primeira_acao, segunda_acao
+):
+    """Duas requisições opostas não podem segurar cada linha e esperar o grafo.
+
+    O observador retém a primeira linha do grafo transferido até as duas
+    chamadas públicas estarem esperando travas. Na ordem antiga, as chamadas
+    já seguravam suas linhas de extrato, formando um ciclo ao devolver a outra
+    ponta. A ordem corrigida permite concluir sem erro técnico.
+    """
+    from banking.models import FinancialAccount
+
+    destino = FinancialAccount.objects.create(
+        owner=cenario.dono,
+        institution=cenario.conta.institution,
+        account_name="Real de destino",
+        currency="BRL",
+        initial_balance_date=date(2026, 1, 1),
+    )
+    save_transfer_destination_accesses(cenario.admin, {cenario.conta.pk, destino.pk})
+    categoria = CashFlowCategory.objects.create(
+        category_name="Transferência concorrente", kind=CATEGORY_KIND_TRANSFER
+    )
+    saida, entrada_transferencia = create_transaction_batch(
+        TransactionRequest(
+            account_id=cenario.conta.pk,
+            category_id=categoria.pk,
+            entry_type=ENTRY_TYPE_EXPENSE,
+            description="Transferência sintética",
+            entry_amount=Decimal("10.00"),
+            installments=1,
+            due_date=date(2026, 9, 10),
+            status=STATUS_REALIZED,
+            realized_date=date(2026, 9, 10),
+            realized_amount=Decimal("10.00"),
+            counterparty_account_id=destino.pk,
+        ),
+        user=cenario.admin,
+    )
+    contas = {a.pk: a for a in FinancialAccount.objects.filter(pk__in=[cenario.conta.pk, destino.pk])}
+    linhas = []
+    for sufixo, ponta, valor in (("a", saida, "-10.00"), ("b", entrada_transferencia, "10.00")):
+        lote = BankStatementImport.objects.create(
+            account=contas[ponta.account_id], source_filename=f"undo-{sufixo}.csv", row_count=1
+        )
+        linhas.append(BankStatementLine.objects.create(
+            import_batch=lote,
+            account=contas[ponta.account_id],
+            statement_date=date(2026, 9, 10),
+            description=f"Transferência {sufixo}",
+            amount=Decimal(valor),
+            line_hash=f"undo-{sufixo}-{ponta.id}",
+            matched_entry=ponta,
+            status=LINE_STATUS_RECONCILED,
+        ))
+
+    pronta, liberar = Event(), Event()
+
+    def observador():
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SET application_name = 'qa-transfer-undo-observer'")
+                CashFlowEntry.objects.select_for_update(of=("self",)).get(
+                    pk=min(saida.pk, entrada_transferencia.pk)
+                )
+                pronta.set()
+                assert liberar.wait(timeout=10)
+        finally:
+            connections.close_all()
+
+    inicio = Barrier(2)
+
+    nomes_sessoes = [f"qa-transfer-undo-{linha.pk}" for linha in linhas]
+
+    def desfazer(linha, acao, nome_sessao):
+        connections.close_all()
+        inicio.wait(timeout=10)
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SET application_name = %s",
+                    [nome_sessao],
+                )
+                cursor.execute("SET lock_timeout = '8s'")
+            if acao == "lote":
+                resultado = reconciliation.undo_statement_import(
+                    cenario.admin, batch_id=linha.import_batch_id
+                )
+            else:
+                # Os formulários HTTP entregam ids como texto.
+                resultado = reconciliation.undo_reconciliation(
+                    cenario.admin, line_id=str(linha.pk)
+                )
+            return resultado, None
+        except Exception as erro:  # noqa: BLE001 - o teste reprova erro técnico de concorrência
+            return None, erro
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        observador_futuro = pool.submit(observador)
+        assert pronta.wait(timeout=10)
+        try:
+            primeira = pool.submit(desfazer, linhas[0], primeira_acao, nomes_sessoes[0])
+            segunda = pool.submit(desfazer, linhas[1], segunda_acao, nomes_sessoes[1])
+            prazo = monotonic() + 10
+            while monotonic() < prazo:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT count(*)
+                        FROM pg_stat_activity a
+                        WHERE a.datname = current_database()
+                          AND a.application_name IN (%s, %s)
+                          AND a.wait_event_type = 'Lock'
+                          AND cardinality(pg_blocking_pids(a.pid)) > 0
+                        """, nomes_sessoes,
+                    )
+                    if cursor.fetchone()[0] >= 2:
+                        break
+                sleep(0.05)
+            else:
+                raise AssertionError("as duas chamadas não chegaram a esperar pelo lock do lançamento")
+        finally:
+            liberar.set()
+        observador_futuro.result(timeout=10)
+        resultados = [primeira.result(timeout=15), segunda.result(timeout=15)]
+
+    erros = [erro for _, erro in resultados if erro is not None]
+    assert all(isinstance(erro, ValueError) for erro in erros), erros
+    assert len(erros) <= 1
+    assert all(str(erro) == "Linha de extrato não está conciliada." for erro in erros)
+    restantes = BankStatementLine.objects.filter(pk__in=[linha.pk for linha in linhas])
+    assert all(linha.status == "novo" and linha.matched_entry_id is None for linha in restantes)
+    assert set(CashFlowEntry.objects.filter(
+        pk__in=[saida.pk, entrada_transferencia.pk]
+    ).values_list("status", flat=True)) == {STATUS_PENDING}
+    for linha, acao, (_resultado, erro) in zip(
+        linhas, (primeira_acao, segunda_acao), resultados, strict=True
+    ):
+        if acao == "lote":
+            assert erro is None
+            assert not BankStatementImport.objects.filter(pk=linha.import_batch_id).exists()
 
 
 # --- projeção recorrente: a trava consultiva que serializa a extensão e o recolhimento --------------------------
@@ -268,3 +431,207 @@ def test_transferir_com_lancamento_espera_o_lancamento_e_recusa_o_que_outra_tran
 
     assert isinstance(erro, ValueError)
     assert "mudou desde a prévia" in str(erro)
+
+
+def test_desfazer_importacao_revalida_acesso_depois_de_esperar_a_conta(cenario):
+    from accounts.models import UserOwnerAccess
+    from bank_statements.models import LINE_STATUS_NEW
+    from banking.models import FinancialAccount
+
+    UserOwnerAccess.objects.create(
+        user=cenario.restrito,
+        owner=cenario.dono,
+        can_view=True,
+        can_update=True,
+        can_delete=False,
+    )
+    importacao = lote(cenario)
+    linhas = list(BankStatementLine.objects.filter(import_batch=importacao))
+    assert linhas
+    assert all(linha.status == LINE_STATUS_NEW for linha in linhas)
+
+    def travar_conta_e_revogar_acesso():
+        FinancialAccount.objects.select_for_update().get(pk=cenario.conta.pk)
+        UserOwnerAccess.objects.filter(user=cenario.restrito, owner=cenario.dono).delete()
+
+    _, erro = com_primeira_operacao_aberta(
+        lambda: reconciliation.undo_statement_import(cenario.restrito, batch_id=importacao.pk),
+        travar_conta_e_revogar_acesso,
+    )
+
+    assert isinstance(erro, ValueError)
+    assert str(erro) == "Acesso negado: você não tem permissão para acessar este lote de importação."
+    assert BankStatementImport.objects.filter(pk=importacao.pk).exists()
+    assert BankStatementLine.objects.filter(import_batch=importacao).count() == len(linhas)
+
+
+def test_criar_lancamento_e_desfazer_lote_concorrem_conta_antes_da_linha(cenario):
+    """A criação e o undo do lote precisam disputar conta antes da linha.
+
+    A ordem antiga bloqueava a linha na criação e depois esperava a conta,
+    enquanto o undo segurava a conta e esperava a linha: ciclo reproduzido
+    com a conta mantida por uma sessão observadora até os dois workers estarem
+    realmente esperando por ela.
+    """
+    from uuid import uuid4
+
+    from banking.models import FinancialAccount
+
+    importacao = lote(cenario)
+    linha = BankStatementLine.objects.filter(import_batch=importacao).order_by("id").first()
+    assert linha is not None and linha.status == "novo"
+    linhas_ids = list(BankStatementLine.objects.filter(import_batch=importacao).values_list("pk", flat=True))
+    entradas_antes = CashFlowEntry.objects.count()
+
+    sufixo = uuid4().hex[:12]
+    observador_app = f"qa-undo-create-observer-{sufixo}"
+    undo_app = f"qa-undo-create-undo-{sufixo}"
+    create_app = f"qa-undo-create-create-{sufixo}"
+    apps = (undo_app, create_app)
+    pids = {}
+    prontos = {app: Event() for app in apps}
+
+    def executar(app, operation):
+        connections.close_all()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET application_name = %s", [app])
+                cursor.execute("SET lock_timeout = '15s'")
+                cursor.execute("SET statement_timeout = '20s'")
+                cursor.execute("SELECT pg_backend_pid()")
+                pids[app] = cursor.fetchone()[0]
+            prontos[app].set()
+            try:
+                return operation(), None
+            except Exception as erro:  # noqa: BLE001 - validar resultado concorrente
+                return None, erro
+        finally:
+            connections.close_all()
+
+    def esperar_lock_do_observador(app, observer_pid):
+        limite = monotonic() + 10
+        while monotonic() < limite:
+            with connection.cursor() as cursor:
+                # pg_stat_activity pode ser servido do snapshot da consulta
+                # anterior; limpe-o para observar a fila atual de locks.
+                cursor.execute("SELECT pg_stat_clear_snapshot()")
+                cursor.execute(
+                    """
+                    WITH RECURSIVE bloqueadores(pid) AS (
+                        SELECT unnest(pg_blocking_pids(%s))
+                        UNION
+                        SELECT unnest(pg_blocking_pids(bloqueadores.pid))
+                        FROM bloqueadores
+                    )
+                    SELECT atividade.pid, atividade.wait_event_type,
+                           EXISTS (SELECT 1 FROM bloqueadores WHERE pid = %s)
+                    FROM pg_stat_activity AS atividade
+                    WHERE atividade.datname = current_database()
+                      AND atividade.application_name = %s
+                    """,
+                    [pids[app], observer_pid, app],
+                )
+                row = cursor.fetchone()
+            if (
+                row is not None
+                and row[0] == pids[app]
+                and row[1] == "Lock"
+                and row[2]
+            ):
+                return
+            sleep(0.02)
+        raise AssertionError(f"worker {app} não ficou esperando pelo lock da conta")
+
+    undo_futuro = create_futuro = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SET application_name = %s", [observador_app])
+                    cursor.execute("SELECT pg_backend_pid()")
+                    observer_pid = cursor.fetchone()[0]
+                FinancialAccount.objects.select_for_update().get(pk=linha.account_id)
+
+                undo_futuro = pool.submit(
+                    executar,
+                    undo_app,
+                    lambda: reconciliation.undo_statement_import(cenario.admin, batch_id=importacao.pk),
+                )
+                assert prontos[undo_app].wait(timeout=5)
+                esperar_lock_do_observador(undo_app, observer_pid)
+
+                create_futuro = pool.submit(
+                    executar,
+                    create_app,
+                    lambda: reconciliation.create_entry_from_line(
+                        cenario.admin,
+                        line_id=str(linha.pk),
+                        category_id=cenario.categoria.pk,
+                    ),
+                )
+                assert prontos[create_app].wait(timeout=5)
+                esperar_lock_do_observador(create_app, observer_pid)
+            # Sair da transação libera a conta somente depois que os dois
+            # workers foram observados esperando pela mesma sessão.
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("RESET application_name")
+
+        undo_resultado, undo_erro = undo_futuro.result(timeout=20)
+        create_resultado, create_erro = create_futuro.result(timeout=20)
+
+    assert undo_erro is None, undo_erro
+    assert undo_resultado == (2, 0)
+    assert create_resultado is None
+    assert isinstance(create_erro, ValueError)
+    assert str(create_erro) == "Linha de extrato não encontrada."
+    assert not BankStatementImport.objects.filter(pk=importacao.pk).exists()
+    assert not BankStatementLine.objects.filter(pk__in=linhas_ids).exists()
+    assert CashFlowEntry.objects.count() == entradas_antes
+
+
+def test_desfazer_lote_aborta_se_conciliacao_adiciona_conta_ao_grafo(cenario):
+    """O undo aborta se uma conciliação concorrente revela conta não travada."""
+    from banking.models import FinancialAccount
+
+    importacao = lote(cenario)
+    linha = BankStatementLine.objects.get(import_batch=importacao, amount=Decimal("-10.00"))
+    assert linha.status == "novo"
+    destino = FinancialAccount.objects.create(
+        owner=cenario.dono,
+        institution=cenario.conta.institution,
+        account_name="Destino sintético do undo concorrente",
+        currency="BRL",
+        initial_balance_date=date(2026, 1, 1),
+    )
+    CashFlowCategory.objects.create(
+        category_name="Transferência sintética para conta extra",
+        kind=CATEGORY_KIND_TRANSFER,
+    )
+    save_transfer_destination_accesses(cenario.admin, {cenario.conta.pk, destino.pk})
+    ids_antes = set(CashFlowEntry.objects.values_list("pk", flat=True))
+
+    def conciliar_transferencia_sem_commit():
+        FinancialAccount.objects.select_for_update().get(pk=cenario.conta.pk)
+        reconciliation.transfer_from_line(
+            cenario.admin,
+            line_id=linha.pk,
+            other_account_id=destino.pk,
+        )
+
+    _, erro = com_primeira_operacao_aberta(
+        lambda: reconciliation.undo_statement_import(cenario.admin, batch_id=importacao.pk),
+        conciliar_transferencia_sem_commit,
+    )
+
+    assert isinstance(erro, ValueError)
+    assert str(erro) == "A conciliação mudou durante a operação. Tente novamente."
+    assert BankStatementImport.objects.filter(pk=importacao.pk).exists()
+    assert BankStatementLine.objects.filter(import_batch=importacao).count() == 2
+    linha.refresh_from_db()
+    assert linha.status == LINE_STATUS_RECONCILED
+    assert linha.matched_entry_id is not None
+    novas_entradas = list(CashFlowEntry.objects.exclude(pk__in=ids_antes).order_by("id"))
+    assert len(novas_entradas) == 2
+    assert {entry.account_id for entry in novas_entradas} == {cenario.conta.pk, destino.pk}
+    assert all(entry.status == STATUS_REALIZED for entry in novas_entradas)

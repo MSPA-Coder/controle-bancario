@@ -129,25 +129,19 @@ def test_fechamentos_simultaneos_criam_um_unico_registro(cenario):
     assert fechamento.active and fechamento.closing_balance == Decimal("0")
 
 
-def test_transferencias_opostas_de_extratos_nao_travam_entre_si(cenario_transferencia, monkeypatch):
+def test_transferencias_opostas_de_extratos_nao_travam_entre_si(cenario_transferencia):
     _cliente, user, contas, _categorias = cenario_transferencia
     primeira = test_conciliacao_transferir._linha(contas["real"], "Transferência A", "-10", 1)
     segunda = test_conciliacao_transferir._linha(contas["mp"], "Transferência B", "-20", 1)
     barreira = Barrier(2)
-    obter_linha = reconciliation._get_line_in_scope
-
-    def obter_e_sincronizar(*args, **kwargs):
-        linha = obter_linha(*args, **kwargs)
+    def transferir(linha, destino):
         barreira.wait(timeout=8)
-        return linha
+        reconciliation.transfer_from_line(user, line_id=linha.id, other_account_id=destino.id)
 
-    monkeypatch.setattr(reconciliation, "_get_line_in_scope", obter_e_sincronizar)
     with ThreadPoolExecutor(max_workers=2) as pool:
         futuros = [
-            pool.submit(executar, lambda: reconciliation.transfer_from_line(
-                user, line_id=primeira.id, other_account_id=contas["mp"].id)),
-            pool.submit(executar, lambda: reconciliation.transfer_from_line(
-                user, line_id=segunda.id, other_account_id=contas["real"].id)),
+            pool.submit(executar, lambda: transferir(primeira, contas["mp"])),
+            pool.submit(executar, lambda: transferir(segunda, contas["real"])),
         ]
         assert [f.result(timeout=20) for f in futuros] == [None, None]
     assert CashFlowEntry.objects.count() == 4

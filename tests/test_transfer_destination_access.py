@@ -23,6 +23,7 @@ from core.domain.finance import (
     OPERATION_SCOPE_SINGLE,
     STATUS_PROJECTED,
 )
+from core.domain.identity import USER_TYPE_USER
 from reports.services import InvalidMonthPeriodError, resolve_month_period
 from transactions import services, views
 from transactions.models import BankOperation, CashFlowCategory, CashFlowEntry
@@ -286,3 +287,71 @@ def test_matching_realized_transfer_cannot_be_reconciled_after_grant_revocation(
     line.refresh_from_db()
     assert line.status == 'novo'
     assert line.matched_entry_id is None
+
+
+def test_undo_reconciliation_rechecks_revoked_transfer_destination_after_unrealize(transfer_setup):
+    from bank_statements.models import LINE_STATUS_RECONCILED
+    from bank_statements.reconciliation import undo_reconciliation
+    from banking.services import can_access_account
+    from core.domain.finance import STATUS_PENDING
+
+    user, origin, destination, category = transfer_setup
+    user.user_type = USER_TYPE_USER
+    user.save(update_fields=["user_type"])
+    save_transfer_destination_accesses(user, {destination.id})
+    origin_entry, destination_entry = services.create_transaction_batch(
+        _request(origin, destination, category), user=user
+    )
+
+    lote_origem = BankStatementImport.objects.create(
+        account=origin, source_filename="undo-cross-owner-origin.csv", row_count=1
+    )
+    lote_destino = BankStatementImport.objects.create(
+        account=destination, source_filename="undo-cross-owner-destination.csv", row_count=1
+    )
+    linha_origem = BankStatementLine.objects.create(
+        import_batch=lote_origem,
+        account=origin,
+        statement_date=date(2026, 9, 10),
+        description="Transferência saída",
+        amount=Decimal("-10.00"),
+        line_hash="undo-cross-owner-origin",
+        matched_entry=origin_entry,
+        status=LINE_STATUS_RECONCILED,
+    )
+    linha_destino = BankStatementLine.objects.create(
+        import_batch=lote_destino,
+        account=destination,
+        statement_date=date(2026, 9, 10),
+        description="Transferência entrada",
+        amount=Decimal("10.00"),
+        line_hash="undo-cross-owner-destination",
+        matched_entry=destination_entry,
+        status=LINE_STATUS_RECONCILED,
+    )
+
+    services.realize_transaction(
+        origin_entry, realized_date=date(2026, 9, 10), user=user
+    )
+    services.unrealize_transaction(origin_entry, user=user)
+    origin_entry.refresh_from_db()
+    destination_entry.refresh_from_db()
+    assert origin_entry.status == STATUS_PENDING
+    assert destination_entry.status == STATUS_PENDING
+
+    save_transfer_destination_accesses(user, set())
+    assert not can_access_account(user, destination.id, "update")
+
+    with pytest.raises(ValueError, match="permissão para usar a conta destino"):
+        undo_reconciliation(user, line_id=str(linha_origem.pk))
+
+    linha_origem.refresh_from_db()
+    linha_destino.refresh_from_db()
+    origin_entry.refresh_from_db()
+    destination_entry.refresh_from_db()
+    assert linha_origem.status == LINE_STATUS_RECONCILED
+    assert linha_origem.matched_entry_id == origin_entry.pk
+    assert linha_destino.status == LINE_STATUS_RECONCILED
+    assert linha_destino.matched_entry_id == destination_entry.pk
+    assert origin_entry.status == STATUS_PENDING
+    assert destination_entry.status == STATUS_PENDING

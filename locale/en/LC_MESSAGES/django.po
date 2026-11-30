@@ -975,6 +975,10 @@ msgid "Linha de extrato já conciliada ou ignorada."
 msgstr "Statement line already reconciled or skipped."
 
 #: bank_statements/extrato.py
+msgid "O lançamento mudou desde a prévia."
+msgstr "The entry changed since the preview."
+
+#: bank_statements/extrato.py
 msgid "As duas linhas não têm o mesmo valor."
 msgstr "The two lines do not have the same amount."
 
@@ -1221,6 +1225,10 @@ msgstr "Invalid bank statement line."
 #: bank_statements/reconciliation.py
 msgid "Linha de extrato não encontrada."
 msgstr "Bank statement line not found."
+
+#: bank_statements/reconciliation.py
+msgid "A conciliação mudou durante a operação. Tente novamente."
+msgstr "The reconciliation changed during the operation. Please try again."
 
 #: bank_statements/reconciliation.py
 msgid "Selecione a linha do extrato e o lançamento a conciliar."

@@ -45,12 +45,15 @@ from core.domain.finance import (
 from transactions.models import CashFlowCategory, CashFlowEntry
 from transactions.services import (
     TransactionRequest,
+    _entry_graph_ids,
+    _lock_entry_graph,
     assert_entry_period_open,
     assert_transfer_destination_authorized,
     counterparty_accounts_for_transfer,
     create_transaction_batch,
     is_month_closed,
     list_categories,
+    lock_accounts,
     realize_transaction,
     unrealize_transaction,
 )
@@ -418,51 +421,42 @@ def _get_line_in_scope(
     if not line_id:
         raise ValueError(gettext("Linha de extrato inválida."))
     lines = BankStatementLine.objects.select_related("account")
-    if for_update:
-        # Não bloquear a conta incluída pelo select_related: transferências
-        # entre duas contas precisam adquiri-las na ordem de lock_accounts.
-        lines = lines.select_for_update(of=("self",))
     try:
         line = lines.get(id=line_id)
     except BankStatementLine.DoesNotExist as exc:
         raise ValueError(gettext("Linha de extrato não encontrada.")) from exc
     if not can_access_account(user, line.account_id, action):
         raise ValueError(gettext("Acesso negado: você não tem permissão para acessar esta linha de extrato."))
+    if for_update:
+        # A criação a partir do extrato também passa por este caminho. Ela
+        # precisa disputar a conta antes da linha, como a desconciliação.
+        lock_accounts((line.account_id,))
+        try:
+            current = lines.select_for_update(of=("self",)).get(pk=line.pk)
+        except BankStatementLine.DoesNotExist as exc:
+            raise ValueError(gettext("Linha de extrato não encontrada.")) from exc
+        if current.account_id != line.account_id:
+            raise ValueError(gettext("A conciliação mudou durante a operação. Tente novamente."))
+        if not can_access_account(user, current.account_id, action):
+            raise ValueError(gettext("Acesso negado: você não tem permissão para acessar esta linha de extrato."))
+        line = current
     return line
 
 
-def _locked_entry_for_update(entry_id) -> CashFlowEntry:
-    """Carrega o lançamento e, se necessário, toda a transferência sob lock.
-
-    A conciliação de duas linhas concorrentes precisa disputar o mesmo lock do
-    lançamento antes de verificar a unicidade lógica. Para transferências, as
-    duas pontas são bloqueadas numa única consulta, em ordem determinística,
-    evitando que duas operações concorrentes adquiram as pontas em ordens
-    diferentes.
-    """
+def _locked_entry_for_update(entry_id, *, extra_account_ids=()) -> CashFlowEntry:
+    """Bloqueia a conta e o grafo antes de qualquer linha de extrato."""
     try:
         snapshot = CashFlowEntry.objects.get(id=entry_id)
     except CashFlowEntry.DoesNotExist as exc:
         raise ValueError(gettext("Lançamento não encontrado.")) from exc
 
-    entry_ids = {snapshot.id}
-    if snapshot.source_entry_id:
-        entry_ids.add(snapshot.source_entry_id)
-    elif snapshot.operation_type == "internal_transfer":
-        entry_ids.update(
-            CashFlowEntry.objects.filter(source_entry_id=snapshot.id).values_list("id", flat=True)
+    try:
+        current, _locked_entries = _lock_entry_graph(
+            snapshot, extra_account_ids=extra_account_ids
         )
-
-    locked_entries = list(
-        CashFlowEntry.objects.select_for_update()
-        .select_related("account")
-        .filter(id__in=entry_ids)
-        .order_by("id")
-    )
-    for entry in locked_entries:
-        if entry.id == snapshot.id:
-            return entry
-    raise ValueError(gettext("Lançamento não encontrado."))
+    except CashFlowEntry.DoesNotExist as exc:
+        raise ValueError(gettext("Lançamento não encontrado.")) from exc
+    return current
 
 
 def rendimentos_agrupados(lines) -> list[dict]:
@@ -599,7 +593,7 @@ def reconcile_line_with_entry(
     corrigida para a da linha (ver `_conciliar_corrigindo_realizacao`);
     `autorizar_meses` deixa essa correção reabrir mês fechado.
     """
-    line = _get_line_in_scope(user, line_id, "update", for_update=True)
+    line_snapshot = _get_line_in_scope(user, line_id, "update")
     if not entry_id:
         raise ValueError(gettext("Selecione a linha do extrato e o lançamento a conciliar."))
     try:
@@ -608,7 +602,16 @@ def reconcile_line_with_entry(
         raise ValueError(gettext("Lançamento não encontrado.")) from exc
     if not can_access_account(user, entry_scope.account_id, "update"):
         raise ValueError(gettext("Acesso negado: você não tem permissão para acessar este lançamento."))
-    entry = _locked_entry_for_update(entry_id)
+    entry = _locked_entry_for_update(entry_id, extra_account_ids=(line_snapshot.account_id,))
+    line = _get_line_in_scope(user, line_id, "update", for_update=True)
+    if (
+        line.account_id != line_snapshot.account_id
+        or line.status != line_snapshot.status
+        or line.matched_entry_id != line_snapshot.matched_entry_id
+        or line.statement_date != line_snapshot.statement_date
+        or line.amount != line_snapshot.amount
+    ):
+        raise ValueError(gettext("A conciliação mudou durante a operação. Tente novamente."))
     # A autorização é revalidada depois dos locks: a leitura feita antes da
     # operação não pode ser a única barreira para uma mudança concorrente de
     # permissões ou de concessão de destino de transferência.
@@ -756,26 +759,66 @@ def correcao_da_realizacao(*, entry_antes: tuple, line: BankStatementLine) -> st
 def undo_reconciliation(user, *, line_id) -> BankStatementLine:
     """Desfaz a conciliação de uma linha, revertendo o lançamento vinculado
     para "vencidos" (e sua contraparte de transferência, se houver)."""
-    line = _get_line_in_scope(user, line_id, "update", for_update=True)
-    if line.status != LINE_STATUS_RECONCILED or line.matched_entry_id is None:
+    line_snapshot = _get_line_in_scope(user, line_id, "update")
+    if line_snapshot.status != LINE_STATUS_RECONCILED or line_snapshot.matched_entry_id is None:
         raise ValueError(gettext("Linha de extrato não está conciliada."))
 
-    entry = _locked_entry_for_update(line.matched_entry_id)
+    entry = _locked_entry_for_update(
+        line_snapshot.matched_entry_id, extra_account_ids=(line_snapshot.account_id,)
+    )
+    locked_lines = _lock_lines_for_reconciliation(entry, line_snapshot.pk)
+    line = next((item for item in locked_lines if item.pk == line_snapshot.pk), None)
+    if line is None:
+        raise ValueError(gettext("Linha de extrato não encontrada."))
+    if line.status != LINE_STATUS_RECONCILED or line.matched_entry_id is None:
+        raise ValueError(gettext("Linha de extrato não está conciliada."))
+    if (
+        line.matched_entry_id != line_snapshot.matched_entry_id
+        or line.account_id != line_snapshot.account_id
+    ):
+        raise ValueError(gettext("A conciliação mudou durante a operação. Tente novamente."))
     if not can_access_account(user, line.account_id, "update"):
         raise ValueError(gettext("Acesso negado: você não tem permissão para acessar esta linha de extrato."))
     if not can_access_account(user, entry.account_id, "update"):
         raise ValueError(gettext("Acesso negado: você não tem permissão para acessar este lançamento."))
+    if entry.operation_type == "internal_transfer":
+        # Mesmo que a transferência já esteja desrealizada, devolver a linha
+        # da outra ponta altera dados da conta destino e exige o grant vigente.
+        assert_transfer_destination_authorized(user, entry, "update")
     if entry.status == STATUS_REALIZED:
         unrealize_transaction(entry, user=user)
 
     line.matched_entry = None
     line.status = LINE_STATUS_NEW
     line.save(update_fields=["matched_entry", "status", "updated_at"])
-    line.outras_pontas_devolvidas = _devolver_linha_da_outra_ponta(entry)
+    line.outras_pontas_devolvidas = _devolver_linha_da_outra_ponta(entry, locked_lines=locked_lines)
     return line
 
 
-def _devolver_linha_da_outra_ponta(entry: CashFlowEntry) -> int:
+def _lock_lines_for_reconciliation(entry: CashFlowEntry, line_id) -> list[BankStatementLine]:
+    """Bloqueia a linha escolhida e as linhas da contraparte em ordem de id.
+
+    O grafo financeiro já deve estar bloqueado antes desta função.
+    """
+    from transactions.services import transfer_counterparty
+
+    entry_ids = {entry.id}
+    counterpart = transfer_counterparty(entry)
+    if counterpart is not None:
+        entry_ids.add(counterpart.id)
+    return list(
+        BankStatementLine.objects.select_for_update(of=("self",))
+        .filter(
+            Q(id=line_id)
+            | Q(matched_entry_id__in=entry_ids, status=LINE_STATUS_RECONCILED)
+        )
+        .order_by("id")
+    )
+
+
+def _devolver_linha_da_outra_ponta(
+    entry: CashFlowEntry, *, locked_lines: list[BankStatementLine]
+) -> int:
     """Devolve a "novo" a linha conciliada com a outra ponta da transferência.
 
     Desfazer a realização de uma ponta desfaz a da outra (as duas nunca ficam
@@ -790,9 +833,9 @@ def _devolver_linha_da_outra_ponta(entry: CashFlowEntry) -> int:
     if contraparte is None:
         return 0
     devolvidas = 0
-    for outra in BankStatementLine.objects.select_for_update().filter(
-        matched_entry_id=contraparte.id, status=LINE_STATUS_RECONCILED
-    ):
+    for outra in locked_lines:
+        if outra.matched_entry_id != contraparte.id or outra.status != LINE_STATUS_RECONCILED:
+            continue
         outra.matched_entry = None
         outra.status = LINE_STATUS_NEW
         outra.save(update_fields=["matched_entry", "status", "updated_at"])
@@ -832,16 +875,80 @@ def undo_statement_import(user, *, batch_id) -> tuple[int, int]:
             "use a tela de Fatura para reverter linha a linha."
         ))
 
-    lines = list(BankStatementLine.objects.select_for_update().filter(import_batch_id=batch.id))
+    snapshots = list(BankStatementLine.objects.filter(import_batch_id=batch.id).order_by("id"))
+    _graphs, account_ids, _entry_ids = _graphs_for_statement_lines(snapshots)
+    account_ids.add(batch.account_id)
+    # Cada grafo pode atravessar contas distintas. A união completa precisa
+    # ser adquirida antes do primeiro grafo, sempre na ordem de lock_accounts.
+    locked_accounts = lock_accounts(account_ids)
+    # A espera pela conta pode permitir que o acesso ou o tipo da conta mude.
+    # Revalide ambos com os dados atuais antes de reler ou alterar as linhas.
+    if not can_access_account(user, batch.account_id, "update"):
+        raise ValueError(gettext("Acesso negado: você não tem permissão para acessar este lote de importação."))
+    if locked_accounts[batch.account_id].is_credit_card:
+        raise ValueError(gettext(
+            "Fatura de cartão de crédito não pode ser desfeita por aqui — "
+            "use a tela de Fatura para reverter linha a linha."
+        ))
+
+    # Uma conciliação que estava em andamento pode ter confirmado enquanto
+    # esperávamos pela conta. Use esse estado, como faz a operação individual.
+    snapshots = list(BankStatementLine.objects.filter(import_batch_id=batch.id).order_by("id"))
+    entries_by_graph, current_accounts, graph_entry_ids = _graphs_for_statement_lines(snapshots)
+    if not current_accounts.issubset(account_ids):
+        # Adquirir uma conta nova agora poderia inverter a ordem global.
+        raise ValueError(gettext("A conciliação mudou durante a operação. Tente novamente."))
+    for graph_key in sorted(entries_by_graph):
+        try:
+            _lock_entry_graph(entries_by_graph[graph_key])
+        except CashFlowEntry.DoesNotExist as exc:
+            raise ValueError(gettext("Lançamento não encontrado.")) from exc
+
+    linhas_lote_ids = {line.id for line in snapshots}
+    linhas = list(
+        BankStatementLine.objects.select_for_update(of=("self",))
+        .filter(
+            Q(id__in=linhas_lote_ids)
+            | Q(matched_entry_id__in=graph_entry_ids, status=LINE_STATUS_RECONCILED)
+        )
+        .order_by("id")
+    )
+    linhas_por_id = {line.id: line for line in linhas}
+    for snapshot in snapshots:
+        line = linhas_por_id.get(snapshot.id)
+        if line is None or (
+            line.account_id != snapshot.account_id
+            or line.status != snapshot.status
+            or line.matched_entry_id != snapshot.matched_entry_id
+        ):
+            raise ValueError(gettext("A conciliação mudou durante a operação. Tente novamente."))
+
     reconciled_count = 0
-    for line in lines:
+    for line in snapshots:
         if line.status == LINE_STATUS_RECONCILED and line.matched_entry_id:
             undo_reconciliation(user, line_id=line.id)
             reconciled_count += 1
 
-    line_count = len(lines)
+    line_count = len(snapshots)
     batch.delete()
     return line_count, reconciled_count
+
+
+def _graphs_for_statement_lines(lines):
+    """Descobre as contas de todos os grafos antes de adquirir qualquer trava."""
+    entries_by_graph: dict[tuple[int, ...], CashFlowEntry] = {}
+    account_ids = {line.account_id for line in lines}
+    graph_entry_ids: set[int] = set()
+    matched_ids = {
+        line.matched_entry_id for line in lines
+        if line.status == LINE_STATUS_RECONCILED and line.matched_entry_id is not None
+    }
+    for entry in CashFlowEntry.objects.filter(pk__in=matched_ids).order_by("id"):
+        entry_ids, graph_accounts = _entry_graph_ids(entry)
+        entries_by_graph.setdefault(tuple(sorted(entry_ids)), entry)
+        account_ids.update(graph_accounts)
+        graph_entry_ids.update(entry_ids)
+    return entries_by_graph, account_ids, graph_entry_ids
 
 
 @db_transaction.atomic
@@ -929,17 +1036,23 @@ def transfer_from_line(
     `counterparty_amount_for_transfer`)."""
     from .extrato import _categoria_de_transferencia
 
-    line = _get_line_in_scope(user, line_id, "update", for_update=True)
-    if line.status != LINE_STATUS_NEW or line.matched_entry_id is not None:
+    line_snapshot = _get_line_in_scope(user, line_id, "update")
+    if line_snapshot.status != LINE_STATUS_NEW or line_snapshot.matched_entry_id is not None:
         raise ValueError(gettext("Linha de extrato já conciliada ou ignorada."))
-    if line.account.is_credit_card:
+    if line_snapshot.account.is_credit_card:
         raise ValueError(gettext("Linha de cartão: use a tela de Faturas."))
     try:
         other = FinancialAccount.objects.get(id=int(other_account_id))
     except (TypeError, ValueError, FinancialAccount.DoesNotExist) as exc:
         raise ValueError(gettext("Escolha a outra conta da transferência.")) from exc
-    if other.id == line.account_id:
+    if other.id == line_snapshot.account_id:
         raise ValueError(gettext("A outra conta da transferência precisa ser diferente da conta do extrato."))
+
+    lock_accounts((line_snapshot.account_id, other.pk))
+    line = _get_line_in_scope(user, line_snapshot.pk, "update", for_update=True)
+    if line.status != LINE_STATUS_NEW or line.matched_entry_id is not None:
+        raise ValueError(gettext("Linha de extrato já conciliada ou ignorada."))
+    other.refresh_from_db()
 
     valor_da_linha = abs(line.amount)
     saida = line.amount < 0

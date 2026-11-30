@@ -65,8 +65,11 @@ from transactions.models import BankOperation, CashFlowCategory, CashFlowEntry
 from transactions.services import (
     TransactionRequest,
     _account_label,
+    _entry_graph_ids,
+    _lock_entry_graph,
     create_transaction_batch,
     is_month_closed,
+    lock_accounts,
 )
 
 from . import reconciliation
@@ -626,9 +629,36 @@ def _linha_travada(user, linha_id, acao: str = "update") -> BankStatementLine:
     return linha
 
 
+def _travar_recursos_do_plano(plano: Plano) -> None:
+    """Adquire contas e grafo financeiro antes de bloquear linhas do plano."""
+    account_ids = {plano.linha.account_id}
+    if plano.par is not None:
+        account_ids.add(plano.par.account_id)
+    destino_id = getattr(plano.conta_destino, "id", None)
+    if destino_id is not None:
+        account_ids.add(destino_id)
+
+    entry_snapshot = None
+    if plano.lancamento is not None:
+        try:
+            entry_snapshot = CashFlowEntry.objects.get(id=plano.lancamento.id)
+        except CashFlowEntry.DoesNotExist as exc:
+            raise ValueError(gettext("O lançamento mudou desde a prévia.")) from exc
+        _entry_ids, graph_account_ids = _entry_graph_ids(entry_snapshot)
+        account_ids.update(graph_account_ids)
+
+    lock_accounts(account_ids)
+    if entry_snapshot is not None:
+        try:
+            _lock_entry_graph(entry_snapshot)
+        except CashFlowEntry.DoesNotExist as exc:
+            raise ValueError(gettext("O lançamento mudou desde a prévia.")) from exc
+
+
 def _aplicar_par(user, plano: Plano, audit_context) -> None:
-    primeira = _linha_travada(user, plano.linha.id)
-    segunda = _linha_travada(user, plano.par.id)
+    primeira, segunda = sorted((plano.linha, plano.par), key=lambda line: line.id)
+    primeira = _linha_travada(user, primeira.id)
+    segunda = _linha_travada(user, segunda.id)
     saida, entrada = (primeira, segunda) if primeira.amount < 0 else (segunda, primeira)
     if saida.amount + entrada.amount != 0:
         raise ValueError(gettext("As duas linhas não têm o mesmo valor."))
@@ -784,6 +814,7 @@ def aplicar(
             continue
         try:
             with db_transaction.atomic():
+                _travar_recursos_do_plano(plano)
                 if plano.acao in (CONCILIA, CONCILIA_APROXIMADA):
                     reconciliation.reconcile_line_with_entry(
                         user, line_id=linha.id, entry_id=plano.lancamento.id, audit_context=audit_context,
