@@ -1,7 +1,7 @@
 # Diretrizes de teste
 
-Cópia de `_manutencao/docs/TESTES.md`: mude lá e rode
-`compartilhados/sincronizar.py --aplicar`. O que é próprio de um projeto
+Cópia de `_manutencao/docs/TESTES.md`. Edite a canônica e siga o procedimento
+Docker de `_manutencao/compartilhados/README.md`. O que é próprio de um projeto
 (camadas, marcadores, comando) fica no `AGENTS.md` dele. A numeração T1–T16 é
 citada em testes e documentos: regra nova ganha o número seguinte e nenhuma
 muda de número.
@@ -20,7 +20,8 @@ institucionais. Mudança sem risco não precisa de teste novo.
 
 **T13.** Fluxo que mexe em dinheiro, dado ou acesso cobre cinco casos: o
 caminho feliz; o erro esperado; a repetição e a simultaneidade (o mesmo envio
-duas vezes, duas requisições ao mesmo tempo, contra PostgreSQL real); o limite
+duas vezes, duas requisições ao mesmo tempo, usando o mecanismo que protege a
+operação, como o PostgreSQL real quando a garantia vive nele); o limite
 (zero, máximo, virada de mês, saldo exato); e o acesso indevido (outro dono,
 perfil sem permissão). O nome do teste é a frase de comportamento ("quando X,
 o sistema faz Y"), e as frases novas aparecem no resumo da entrega.
@@ -68,15 +69,16 @@ o sistema faz Y"), e as frases novas aparecem no resumo da entrega.
 ## Provar que o teste protege
 
 - **T9. Regressão:** o nome diz a regra, não o bug; o docstring conta o
-  incidente em poucas frases. Antes do commit, rode o teste com a correção
-  desfeita: ele precisa falhar. Teste de tumba (algo removido não volta) só
+  incidente em poucas frases. Antes do commit, confirme que o teste falha
+  na versão anterior ou numa cópia isolada com a correção desfeita.
+  Teste de tumba (algo removido não volta) só
   quando a volta seria perigosa.
 - **T14. Trava de banco:** para saber se um teste a protege, retire a chamada
   numa cópia e rode o arquivo de disputa algumas vezes e a suíte inteira com
   `-x`: saída 0 quer dizer que nada a protege. Teste que só procura a palavra
   da trava no SQL não protege nada (T2).
-- **T15. Mutação** é sob demanda, sem portão: `mutmut` 3.x e `pytest-cov` rodam
-  na imagem `quality`. Configuração que funciona: `source_paths` com os módulos
+- **T15. Mutação** é sob demanda. Confira quais ferramentas a imagem de
+  qualidade oferece. Para `mutmut` 3.x com `pytest-cov`, use `source_paths` com os módulos
   alvo, `pytest_add_cli_args_test_selection` só com os testes que os exercitam
   e `also_copy` com o que o `conftest` precisa. Rode pelo menos 3 vezes; lacuna
   é só o que sobrevive em todas.

@@ -34,10 +34,16 @@ arquivos secretos consumidos pelo Compose:
 .\scripts\provision_compose_secrets.ps1
 ```
 
-O arquivo `.certs/local-root-ca.crt` deve existir. Para um ambiente sem CA
-local, crie-o vazio com `New-Item -ItemType File .certs/local-root-ca.crt -Force`;
-quando houver interceptação HTTPS compatível, gere-o com
-`.\scripts\export_local_ca.ps1`.
+O build precisa de `.certs/local-root-ca.crt`. Quando houver interceptação
+HTTPS compatível, use `.\scripts\export_local_ca.ps1`. Em ambiente sem CA
+local, crie o arquivo vazio apenas se ele faltar:
+
+```powershell
+if (-not (Test-Path -LiteralPath .certs/local-root-ca.crt)) {
+    New-Item -ItemType Directory -Path .certs -Force | Out-Null
+    New-Item -ItemType File -Path .certs/local-root-ca.crt | Out-Null
+}
+```
 
 Suba a pilha operacional:
 

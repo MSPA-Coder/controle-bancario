@@ -1,10 +1,9 @@
 # Conceitos financeiros da frota
 
-Texto-base mantido em `manutencao/docs/CONCEITOS_FINANCEIROS.md`. Os
-repositórios que carregam uma cópia (ControleBancario, ControleRendaVariavel e
-WealthfolioTeste) devem mantê-la alinhada a esta versão. Para mudar uma
-definição, atualize o texto-base e as cópias na mesma rodada. O que é
-particular de um sistema (telas, tabelas, comandos) fica na documentação dele.
+Edite a fonte em `_manutencao/docs/CONCEITOS_FINANCEIROS.md` e sincronize as
+cópias de ControleBancario, ControleRendaVariavel e WealthfolioTeste conforme
+`_manutencao/compartilhados/README.md`. Telas, tabelas e comandos próprios
+de cada sistema ficam na documentação dele.
 
 O objetivo é **uma visão só** do dinheiro e do patrimônio. O ControleBancario
 (CB), o ControleRendaVariavel (CRV) e o Wealthfolio medem partes diferentes da

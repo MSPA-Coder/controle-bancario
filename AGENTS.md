@@ -3,62 +3,56 @@
 <!-- comum: início. Cópia de _manutencao/compartilhados/AGENTS-comum.md; mude lá e rode sincronizar.py --aplicar. -->
 ## Regras comuns aos repositórios
 
-**O que espera o "sim" do mantenedor:** deploy ou publicação, qualquer ação no
-VPS, e apagar dados, volumes ou backups (`docker compose down -v` inclusive).
-Commit e push não esperam. Na dúvida sobre algo irreversível, pergunte; no
-resto, decida e diga o que decidiu.
+**Escopo.** Confirme o checkout e leia a seção de validação deste projeto.
+Em tarefas que cruzam repositórios, confira o guia de cada lado do contrato.
+Use a documentação do assunto e o código que implementa a regra para resolver
+divergências. Relatórios datados registram o estado observado naquela data.
 
-**Ciclo.** Altere, rode a verificação completa deste repositório (seção
-"Validação"), commite direto no `main` quando o bloco de trabalho estiver
-pronto e dê `git push`: sem PR, sem push forçado, sem rebase do `main`
-publicado. A CI roda depois, só como aviso, mas vermelho no `main` se
-investiga. O Dependabot chega por PR, com merge manual. Ao terminar, diga o que
-rodou, o resultado e o que deixou de validar.
+**Autorização.** Deploy, publicação, qualquer ação no VPS e exclusão de dados,
+volumes ou backups (inclusive `docker compose down -v`) exigem o sim do
+mantenedor. Decida os detalhes técnicos reversíveis dentro do pedido.
 
-**Dados e segredos.** Os bancos desta máquina são de teste: não provam nada
-sobre valores reais e não pedem backup. Segredos ficam fora do Git (`.secrets/`
-ou configuração do usuário) e não aparecem em código, imagem, log, diff,
-documento nem relatório.
+**Entrega.** Valide o bloco de trabalho pela seção “Validação”. O fluxo habitual
+é commit no `main` e push direto quando o repositório tem remoto autorizado.
+Respeite pedidos de revisão local e a distribuição definida pelo projeto.
+Preserve o histórico publicado, sem push forçado nem rebase do `main` publicado.
+Onde houver CI, ela informa o resultado após o push. Investigue falhas.
+Onde houver Dependabot, as propostas seguem por PR com
+merge manual. Informe o comando executado, o resultado e o que ficou sem validar.
 
-**Dependências.** Alargue o teto e preserve o piso já verificado: elevar o piso
-afirma uma incompatibilidade, e isso exige prova. Vulnerabilidade se corrige
-atualizando; exceção só explícita, com motivo e data. O Dependabot propõe
-atualização do `uv.lock` por PR (PRs de 08 e 09/11/2026), mas não se confirmou
-que o grafo de dependências do GitHub acompanha o lock (última conferência:
-parado no lock de 13/10/2026): não conte só com o alerta do GitHub, confira
-pela versão travada no repositório e atualize à mão
-(`uv lock --upgrade-package <pacote>`, onde há `uv.lock`) quando o `pip-audit`
-ou o Trivy apontarem.
+**Dados e dependências.** Identifique a origem dos dados e o alvo da operação.
+Só trate como descartável o ambiente de teste identificado pelo projeto.
+Guarde segredos fora do Git. Preserve o sigilo em documentos, código, imagens,
+logs, diffs e relatórios.
+Ao ampliar a faixa de uma dependência, preserve o piso verificado até haver
+evidência de incompatibilidade.
+Diante de alerta, confira a versão efetivamente resolvida no lock ou nas
+constraints. Atualize e valide no ambiente do projeto. Registre motivo e data
+de qualquer exceção.
 
-**Testes.** `docs/TESTES.md`, onde existe, diz o que testar e como. Diante de
-vermelho, decida de quem é o defeito; nunca escreva código para um teste
-passar. Não rode duas verificações do mesmo repositório ao mesmo tempo: a
-segunda recria o ambiente de teste e derruba a primeira.
+**Testes.** Consulte `docs/TESTES.md` onde existir. Se um teste falhar, confronte
+o resultado com o contrato e corrija o código, o teste ou o ambiente conforme a
+causa. Execute em sequência as verificações que recriam o mesmo banco ou serviço.
 
-**Cópias.** Este bloco, `docs/TESTES.md` e os arquivos listados em
-`_manutencao/compartilhados/sincronizar.py` são cópias: mude a canônica lá e
-rode `python compartilhados/sincronizar.py --aplicar` no `_manutencao`.
+**Manutenção dos guias.** Edite a fonte canônica dos arquivos compartilhados e
+use o procedimento de conferência e aplicação em
+`_manutencao/compartilhados/README.md`. No guia local, registre limites,
+armadilhas, comandos e decisões próprias. Uma decisão com alternativas cabe
+em ADR com a linha `Estado:`. O sincronizador limita a parte local a 900 palavras.
 
-**Este arquivo.** Guarde aqui só o que o código não diz: limites, decisões com
-o motivo, armadilhas e comandos. Cada regra mora num lugar só: o que este bloco
-ou `docs/` já dizem não se repete. História fica no `git log`; decisão com
-alternativas vira ADR, que abre com a linha `Estado:` (vigente, ou substituído
-por qual); detalhe de implementação fica no código. Para acrescentar uma
-regra, retire ou funda
-outra: `sincronizar.py` reprova este arquivo acima de 900 palavras fora deste
-bloco.
+**Deploy no VPS1.** Com autorização específica, `~/deploy.sh <app>` atualiza
+o checkout por fast-forward e verifica `/health`. Sites estáticos usam o checkout
+diretamente. Nos apps com contêineres, o script monta as imagens ou usa a imagem
+validada do Wealthfolio quando disponível. Se a nova versão falhar na sonda,
+o script tenta voltar à anterior. A reversão de código não desfaz migrações
+nem dados. Edite o código no repositório de origem. Em apps com imagem,
+valide as bases novas localmente antes de executar `--refresh` a pedido do
+mantenedor. A opção reconstrói a versão que já está no ar.
 
-**Deploy (o que roda no VPS).** Só com o "sim", a cada vez. `~/deploy.sh <app>`
-no VPS1 leva o checkout ao `main`, monta a imagem no servidor, confere
-`/health` e volta sozinho se falhar; a volta não desfaz migração nem dado. O
-VPS só espelha o `main`: nada se edita lá. Imagem-base nova (correção do Debian
-ou do Python) só quando ele pedir: testa na máquina e depois
-`~/deploy.sh <app> --refresh`.
-
-**Dados de produção.** Mudança destrutiva, migração que transforma dado ou
-conversão começa por um dump novo, feito com `~/backup-db.sh --forcar` no VPS e
-conferido no catálogo do BackupRestore. Dump feito à mão não tem `.sha256` e
-reprova a sincronização.
+**Dados de produção.** Antes de mudança destrutiva, migração que transforma
+dados ou conversão, faça um dump novo com `~/backup-db.sh --forcar` no VPS e
+confira-o no catálogo do BackupRestore. O agente de sincronização exige o
+checksum produzido pelo procedimento oficial.
 <!-- comum: fim -->
 
 ## O sistema
@@ -86,8 +80,8 @@ Leia só o documento do assunto da mudança:
   as medidas e a condição de revisão; leia antes de mexer nesse gatilho;
 - `docs/annual-planning-report.md`: contrato de contexto do relatório anual.
 
-O projeto subiu para o Django 6.1 em 08/09/2026: ao depender de comportamento
-do framework, confira as notas da série 6 em vez de assumir a 5.2.
+Consulte a versão resolvida do Django no `uv.lock` ao verificar comportamento
+do framework.
 
 ## Validação
 
@@ -109,7 +103,7 @@ todo commit de código, o script completo.
   com `-Conferir`. Mudar a redação em português muda o `msgid`. Dado gravado,
   nome digitado e texto de máquina não se traduzem.
 - Só documentação: `git diff --check` e
-  `python ../_manutencao/compartilhados/sincronizar.py`.
+  a conferência em Docker do guia de arquivos compartilhados.
 - Docker ou dependência: `docker compose config --quiet`, suba a pilha e
   confira `/health`.
 - Schema ou transformação de dados: revise a migration à mão; em produção, o
