@@ -1,9 +1,14 @@
 import inspect
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
-from unittest.mock import patch
+from threading import Event
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
+from django.db import connection, connections, transaction
 from django.test import RequestFactory
 
 from accounts.models import AccountOwner, AppUser, UserOwnerAccess
@@ -24,6 +29,7 @@ from core.domain.finance import (
     STATUS_PROJECTED,
 )
 from core.domain.identity import USER_TYPE_USER
+from core.models import AuditLog
 from reports.services import InvalidMonthPeriodError, resolve_month_period
 from transactions import services, views
 from transactions.models import BankOperation, CashFlowCategory, CashFlowEntry
@@ -177,6 +183,111 @@ def test_assign_recurring_responsible_requires_full_mandate_and_audits(transfer_
     assert operation.responsible_user_id == target.id
     from core.models import AuditLog
     assert AuditLog.objects.filter(entity_name='bank_operation', entity_id=str(operation.id), action='assign_responsible').exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_duas_atribuicoes_concorrentes_preservam_o_primeiro_responsavel(transfer_setup):
+    """A segunda atribuição espera e respeita o responsável já gravado.
+
+    Duas chamadas administrativas podem disputar a mesma transferência
+    recorrente; apenas uma deve atribuir e produzir auditoria.
+    """
+    primeiro, origin, destination, category = transfer_setup
+    segundo = AppUser.objects.create_user(username="operador-b", password="senha-segura")
+    admin = AppUser.objects.create_user(
+        username="administrator-concurrent", password="senha-segura", user_type="administrator"
+    )
+    for target in (primeiro, segundo):
+        save_function_permissions(target, {"transactions.create"})
+        save_transfer_destination_accesses(target, {destination.id})
+    UserOwnerAccess.objects.create(
+        user=segundo, owner=origin.owner, can_view=True, can_create=True, can_update=True, can_delete=True,
+    )
+    operation = BankOperation.objects.create(
+        operation_key="concurrent-responsible-assignment", operation_type="internal_transfer",
+    )
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SET CONSTRAINTS ALL DEFERRED")
+        source = CashFlowEntry.objects.create(
+            account=origin, category=category, entry_type="despesa", entry_amount=Decimal("10"),
+            due_date=date(2026, 9, 10), is_recurring=True, operation_type="internal_transfer", bank_operation=operation,
+        )
+        CashFlowEntry.objects.create(
+            account=destination, category=category, entry_type="receita", entry_amount=Decimal("10"),
+            due_date=date(2026, 9, 10), is_recurring=True, operation_type="internal_transfer", bank_operation=operation,
+            source_entry=source,
+        )
+
+    primeira_pronta, liberar = Event(), Event()
+    nome_sessao = f"qa-responsible-{operation.pk}"
+    mensagens = SimpleNamespace(success=Mock(), warning=Mock())
+
+    def chamar(target_id):
+        request = RequestFactory().post(
+            "/permissions/",
+            data={"action": "assign_operation_responsible", "operation_id": str(operation.pk), "user_id": str(target_id)},
+        )
+        request.user = AppUser.objects.get(pk=admin.pk)
+        return inspect.unwrap(core_views.permissions_view)(request)
+
+    def primeira_chamada():
+        try:
+            with transaction.atomic():
+                response = chamar(primeiro.pk)
+                primeira_pronta.set()
+                assert liberar.wait(timeout=10)
+                return response.status_code
+        finally:
+            connections.close_all()
+
+    def segunda_chamada():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET application_name = %s", [nome_sessao])
+                cursor.execute("SET lock_timeout = '8s'")
+            response = chamar(segundo.pk)
+            return response.status_code
+        finally:
+            connections.close_all()
+
+    with patch("core.views.messages", mensagens), ThreadPoolExecutor(max_workers=2) as pool:
+        primeira_futura = pool.submit(primeira_chamada)
+        assert primeira_pronta.wait(timeout=10)
+        segunda_futura = pool.submit(segunda_chamada)
+        try:
+            prazo = monotonic() + 8
+            while monotonic() < prazo:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT count(*) FROM pg_stat_activity a
+                        WHERE a.datname = current_database()
+                          AND a.application_name = %s
+                          AND a.wait_event_type = 'Lock'
+                          AND cardinality(pg_blocking_pids(a.pid)) > 0
+                        """,
+                        [nome_sessao],
+                    )
+                    if cursor.fetchone()[0] == 1:
+                        break
+                sleep(0.05)
+            else:
+                raise AssertionError("a segunda atribuição não chegou a esperar pelo lock da operação")
+        finally:
+            liberar.set()
+        assert primeira_futura.result(timeout=10) == 302
+        assert segunda_futura.result(timeout=10) == 302
+
+    operation.refresh_from_db()
+    assert operation.responsible_user_id == primeiro.pk
+    auditorias = AuditLog.objects.filter(
+        entity_name="bank_operation", entity_id=str(operation.pk), action="assign_responsible",
+    )
+    assert auditorias.count() == 1
+    assert auditorias.get().new_values_json["responsible_user_id"] == primeiro.pk
+    assert mensagens.success.call_count == 1
+    assert mensagens.warning.call_count == 1
 
 
 def test_assign_responsible_rejects_invalid_id_without_server_error(transfer_setup):

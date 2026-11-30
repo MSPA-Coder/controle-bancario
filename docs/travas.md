@@ -35,8 +35,11 @@ bloqueia em ordem de id a linha escolhida e as linhas conciliadas com a contrapa
 consome essa lista já bloqueada; não adquire um lock próprio. Isso explica a garantia atual, sem concluir que retirar
 algum lock seria inofensivo.
 
-Na validação integrada final de 30/11/2026, Ruff, mypy e os 1.858 testes da suíte completa passaram pelo
-`scripts/quality.ps1`, com PostgreSQL descartável. Os cenários de disputa listados abaixo integram essa suíte.
+Na validação integrada registrada antes das duas lacunas abaixo, em 30/11/2026, Ruff, mypy e os 1.858 testes da
+suíte completa passaram pelo `scripts/quality.ps1`, com PostgreSQL descartável. Os cenários de disputa listados
+abaixo integram essa suíte.
+Após acrescentar a cobertura e serializar a auditoria das regras, a validação integral de 30/11/2026 passou por
+Ruff, mypy e 1.862 testes via `scripts/quality.ps1`, também com PostgreSQL descartável.
 O teste `test_transfer_destination_access.py::test_undo_reconciliation_rechecks_revoked_transfer_destination_after_unrealize`
 também confirma a recusa após revogar a concessão de destino de uma transferência já desrealizada, preservando
 as linhas de extrato das duas contas.
@@ -61,18 +64,21 @@ as linhas de extrato das duas contas.
 | `bank_statements/services.py::import_statement_file` (advisory) | reimportações simultâneas contam duplicatas sem erro | `test_concorrencia_financeira_postgres.py::test_reimportacoes_simultaneas_contam_duplicatas_sem_erro` (detectada) |
 | `bank_statements/fatura.py::processar` (linhas novas do lote) | fatura processada ao mesmo tempo grava uma vez | `test_fatura_concorrencia_postgres.py::test_fatura_processada_ao_mesmo_tempo_grava_uma_vez` (detectada) |
 | `bank_statements/fatura_projetada.py::atualizar` (conta do cartão) | ler a conta do cartão travada | **Coberta por** `lock_accounts(ids_contas)`, chamado logo acima na mesma transação com todas as contas. É a mesma linha travada duas vezes. Sem teste. |
-| `bank_statements/regras.py::salvar` (`StatementRule`) | duas edições da mesma regra não se sobrepõem a meio | **Sem teste de disputa** (não medida). Edição manual e rara de regra de extrato; o pior resultado é a segunda gravação vencer a primeira, não saldo. Pendente. |
+| `bank_statements/regras.py::salvar` (`StatementRule`) | edição concorrente com exclusão não ressuscita uma regra apagada; a view fotografa sob lock para auditoria | `test_travas_postgres.py::test_editar_regra_espera_a_exclusao_e_nao_recria_a_regra` (service: espera o DELETE e recusa; linha ausente após commit); `test_regras_de_extrato_tela.py::test_edicoes_concorrentes_auditam_cada_estado_apos_esperar_o_lock` (view: `old_values` da segunda edição parte do `new_values` da primeira); `::test_edicao_da_regra_persiste_se_auditoria_best_effort_falhar` (o contrato best-effort não cancela a edição). Execução focada e suíte completa passaram em 30/11/2026; sem mutação isolada do lock. |
 | `banking/services.py::_assert_account_unique` (advisory, conta única) | dois cadastros iguais criam uma conta só | `test_conta_unica_concorrencia_postgres.py::test_mesmo_nome_ao_mesmo_tempo_cria_uma_conta_so` (detectada) |
 | `accounts/login_lockout.py::register_failed_login_attempt` (falha de login) | duas falhas simultâneas não perdem a contagem | `test_travas_postgres.py::test_falha_de_login_espera_a_outra_e_nao_perde_a_contagem` (detectada) |
 | `accounts/login_lockout.py::clear_login_failures` (limpar falhas) | zerar a contagem após o login correto | **Sem efeito observável**: o método grava constantes (`failure_count = 0`, `locked_until_ts = None`), então o resultado é o mesmo com ou sem a trava. Sem teste. |
 | `transactions/management/commands/reconciliar_status_operacoes.py::handle` | comando de manutenção que recalcula o status das operações | **Coberta por** `lock_accounts(contas)` tomada antes, com todas as contas das operações. Comando manual, fora do fluxo do dia a dia. Sem teste. |
-| `core/views.py::permissions_view`, ação `assign_operation_responsible` | dois administradores atribuindo o responsável da mesma operação | **Sem proteção de teste.** Ação administrativa rara; o pior caso é o segundo administrador sobrescrever o primeiro. Pendente. |
+| `core/views.py::permissions_view`, ação `assign_operation_responsible` | duas requisições não atribuem responsáveis diferentes à mesma recorrência nem registram dois sucessos | `test_transfer_destination_access.py::test_duas_atribuicoes_concorrentes_preservam_o_primeiro_responsavel` (view real: segunda espera, é recusada, só o primeiro responsável e uma auditoria persistem). Focados e suíte completa passaram em 30/11/2026, em PostgreSQL efêmero. |
 
 ## Pendências declaradas
 
-- `core/views.py::permissions_view` (ação `assign_operation_responsible`) e `bank_statements/regras.py::salvar` não
-  têm teste de disputa nem garantia que as cubra, por escolha de custo: são ações de uso raro e o pior resultado é
-  um responsável ou uma regra sobrescrita.
+- As disputas acima têm testes comportamentais com PostgreSQL real e observação da espera em `pg_stat_activity`,
+  com timeouts finitos. O teste de `salvar` é no service e cobre edição contra exclusão confirmada, que detecta
+  a ressurreição da regra; não mede isoladamente a retirada do lock. O teste de atribuição percorre a view e
+  confere responsável, recusa e auditoria. O teste de edição pela view confirma snapshots encadeados quando as
+  auditorias são gravadas. `audit_action` continua best-effort por contrato; esses testes não tornam a trilha
+  obrigatória se a própria gravação da auditoria falhar.
 - As linhas marcadas "sem efeito observável" ou "coberta por" dependem do raciocínio escrito aqui. Se um escritor
   novo de `AccountMonthClose` ou de `CashFlowEntry` surgir **sem** passar por `lock_accounts`, as travas de dentro
   passam a ser a única proteção e pedem teste.

@@ -24,9 +24,13 @@ from bank_statements import reconciliation
 from bank_statements.models import (
     LINE_STATUS_IGNORED,
     LINE_STATUS_RECONCILED,
+    RULE_ACTION_IGNORE,
+    RULE_SIGN_ANY,
     BankStatementImport,
     BankStatementLine,
+    StatementRule,
 )
+from bank_statements.regras import salvar as salvar_regra
 from core.domain.finance import (
     CATEGORY_KIND_TRANSFER,
     ENTRY_TYPE_EXPENSE,
@@ -88,6 +92,76 @@ def test_falha_de_login_espera_a_outra_e_nao_perde_a_contagem():
 
     linha.refresh_from_db()
     assert linha.failure_count == 3
+
+
+def test_editar_regra_espera_a_exclusao_e_nao_recria_a_regra():
+    """Uma edição que concorre com exclusão confirmada não pode ressuscitar a regra.
+
+    Sem o lock de linha, a edição pode ler a versão antiga e o UPDATE posterior
+    à exclusão pode virar INSERT pelo caminho normal de `Model.save()`.
+    """
+    regra = StatementRule.objects.create(
+        name="Regra antiga", pattern="PADRAO ANTIGO", action=RULE_ACTION_IGNORE,
+        sign=RULE_SIGN_ANY, active=True,
+    )
+    excluida, liberar = Event(), Event()
+    nome_sessao = f"qa-edit-rule-{regra.pk}"
+
+    def excluir_e_segurar():
+        try:
+            with transaction.atomic():
+                StatementRule.objects.filter(pk=regra.pk).delete()
+                excluida.set()
+                assert liberar.wait(timeout=10)
+        finally:
+            connections.close_all()
+
+    def editar():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET application_name = %s", [nome_sessao])
+                cursor.execute("SET lock_timeout = '8s'")
+            try:
+                return salvar_regra(regra.pk, {
+                    "name": "Regra editada", "pattern": "PADRAO NOVO",
+                    "action": RULE_ACTION_IGNORE, "sign": RULE_SIGN_ANY, "active": "1",
+                }), None
+            except Exception as erro:  # noqa: BLE001 - valida o contrato do service
+                return None, erro
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        primeira = pool.submit(excluir_e_segurar)
+        assert excluida.wait(timeout=10)
+        segunda = pool.submit(editar)
+        try:
+            prazo = monotonic() + 8
+            while monotonic() < prazo:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT count(*) FROM pg_stat_activity a
+                        WHERE a.datname = current_database()
+                          AND a.application_name = %s
+                          AND a.wait_event_type = 'Lock'
+                          AND cardinality(pg_blocking_pids(a.pid)) > 0
+                        """,
+                        [nome_sessao],
+                    )
+                    if cursor.fetchone()[0] == 1:
+                        break
+                sleep(0.05)
+            else:
+                raise AssertionError("a edição não chegou a esperar pela exclusão da regra")
+        finally:
+            liberar.set()
+        primeira.result(timeout=10)
+        _resultado, erro = segunda.result(timeout=10)
+
+    assert isinstance(erro, ValueError)
+    assert str(erro) == "Regra não encontrada."
+    assert not StatementRule.objects.filter(pk=regra.pk).exists()
 
 
 def test_linha_ignorada_por_outra_transacao_nao_vira_lancamento(cenario):

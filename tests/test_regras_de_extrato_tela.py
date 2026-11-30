@@ -12,17 +12,25 @@ O QUE MOTIVOU (10/11/2026)
 """
 from __future__ import annotations
 
+import inspect
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
+from threading import Event
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
-from django.db import connection
+from django.db import connection, connections, transaction
+from django.test import RequestFactory
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from accounts.models import AccountOwner, AppUser, UserOwnerAccess
 from accounts.services import save_transfer_destination_accesses
 from bank_statements import extrato
+from bank_statements import views as bank_statement_views
 from bank_statements.classificacao import Contexto, sugerir_categoria
 from bank_statements.models import (
     RULE_ACTION_CATEGORY,
@@ -36,6 +44,7 @@ from bank_statements.models import (
 )
 from banking.models import FinancialAccount, FinancialInstitution
 from core.domain.finance import CATEGORY_KIND_TRANSFER, ENTRY_TYPE_EXPENSE, STATUS_REALIZED
+from core.models import AuditLog
 from transactions import services
 from transactions.models import CashFlowCategory
 
@@ -146,6 +155,114 @@ def test_tela_altera_desativa_e_exclui(cenario):
 
     client.post(URL, {"acao": "excluir", "regra_id": regra.id})
     assert not StatementRule.objects.exists()
+
+
+def test_edicao_da_regra_persiste_se_auditoria_best_effort_falhar(cenario):
+    client, _user, _contas, cat = cenario
+    regra = StatementRule.objects.create(
+        name="Regra inicial", pattern="PADRAO INICIAL", action=RULE_ACTION_CATEGORY,
+        category=cat["casa"], sign=RULE_SIGN_DEBIT, active=True,
+    )
+
+    with patch("bank_statements.views.audit_action", return_value=None):
+        resposta = client.post(URL, {
+            "acao": "salvar", "regra_id": str(regra.pk), "name": "Regra atualizada",
+            "pattern": "PADRAO ATUALIZADO", "institution": "", "sign": RULE_SIGN_DEBIT,
+            "action": RULE_ACTION_CATEGORY, "category": str(cat["casa"].pk),
+            "destination_account_name": "", "destination_institution": "", "active": "1",
+        })
+
+    regra.refresh_from_db()
+    assert resposta.status_code == 302
+    assert (regra.name, regra.pattern) == ("Regra atualizada", "PADRAO ATUALIZADO")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_edicoes_concorrentes_auditam_cada_estado_apos_esperar_o_lock(cenario):
+    """O old_values da segunda edição deve partir do estado que a primeira gravou."""
+    _client, user, _contas, cat = cenario
+    regra = StatementRule.objects.create(
+        name="Regra inicial", pattern="PADRAO INICIAL", action=RULE_ACTION_CATEGORY,
+        category=cat["casa"], sign=RULE_SIGN_DEBIT, active=True,
+    )
+    admin = user
+    pronta, liberar = Event(), Event()
+    nome_sessao = f"qa-rule-audit-{regra.pk}"
+    mensagens = SimpleNamespace(success=Mock(), error=Mock())
+
+    def chamar(nome, padrao):
+        request = RequestFactory().post(URL, data={
+            "acao": "salvar", "regra_id": str(regra.pk), "name": nome, "pattern": padrao,
+            "institution": "", "sign": RULE_SIGN_DEBIT, "action": RULE_ACTION_CATEGORY,
+            "category": str(cat["casa"].pk), "destination_account_name": "",
+            "destination_institution": "", "active": "1",
+        })
+        request.user = AppUser.objects.get(pk=admin.pk)
+        return inspect.unwrap(bank_statement_views.regras_view)(request)
+
+    def primeira_edicao():
+        try:
+            with transaction.atomic():
+                resposta = chamar("Regra intermediária", "PADRAO INTERMEDIARIO")
+                pronta.set()
+                assert liberar.wait(timeout=10)
+                return resposta.status_code
+        finally:
+            connections.close_all()
+
+    def segunda_edicao():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET application_name = %s", [nome_sessao])
+                cursor.execute("SET lock_timeout = '8s'")
+            return chamar("Regra final", "PADRAO FINAL").status_code
+        finally:
+            connections.close_all()
+
+    with patch("bank_statements.views.messages", mensagens), ThreadPoolExecutor(max_workers=2) as pool:
+        primeira = pool.submit(primeira_edicao)
+        assert pronta.wait(timeout=10)
+        segunda = pool.submit(segunda_edicao)
+        try:
+            prazo = monotonic() + 8
+            while monotonic() < prazo:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT count(*) FROM pg_stat_activity a
+                        WHERE a.datname = current_database()
+                          AND a.application_name = %s
+                          AND a.wait_event_type = 'Lock'
+                          AND cardinality(pg_blocking_pids(a.pid)) > 0
+                        """,
+                        [nome_sessao],
+                    )
+                    if cursor.fetchone()[0] == 1:
+                        break
+                sleep(0.05)
+            else:
+                raise AssertionError("a segunda edição não chegou a esperar pelo lock da regra")
+        finally:
+            liberar.set()
+        assert primeira.result(timeout=10) == 302
+        assert segunda.result(timeout=10) == 302
+
+    regra.refresh_from_db()
+    assert (regra.name, regra.pattern) == ("Regra final", "PADRAO FINAL")
+    auditorias = list(AuditLog.objects.filter(
+        entity_name="statement_rule", entity_id=str(regra.pk), action="update",
+    ).order_by("id"))
+    assert len(auditorias) == 2
+    inicial = {
+        "name": "Regra inicial", "pattern": "PADRAO INICIAL", "institution_id": None,
+        "sign": RULE_SIGN_DEBIT, "action": RULE_ACTION_CATEGORY, "category_id": cat["casa"].pk,
+        "destination_account_name": "", "destination_institution_id": None, "active": True,
+    }
+    assert auditorias[0].old_values_json == inicial
+    assert auditorias[1].old_values_json == auditorias[0].new_values_json
+    assert auditorias[0].new_values_json["name"] == "Regra intermediária"
+    assert auditorias[1].new_values_json["name"] == "Regra final"
+    assert mensagens.success.call_count == 2
 
 
 def test_regra_de_transferencia_pela_tela_leva_a_linha_para_a_conta_do_titular(cenario):

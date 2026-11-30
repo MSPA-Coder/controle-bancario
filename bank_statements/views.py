@@ -5,6 +5,7 @@ from datetime import date
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction as db_transaction
 from django.http import FileResponse, HttpResponse, JsonResponse, QueryDict
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -549,6 +550,54 @@ def _retrato_da_regra(regra) -> dict:
     }
 
 
+def _auditar_regra_best_effort(*args, **kwargs):
+    """Mantém o contrato de `audit_action` sem deixar erro SQL quebrar a mutação.
+
+    A exceção de gravação é capturada por `audit_action`; quando isso acontece,
+    forçamos o savepoint a voltar para que a transação da regra continue válida.
+    """
+    with db_transaction.atomic():
+        if audit_action(*args, **kwargs) is None:
+            # `audit_action` já registrou a falha e, por contrato, ela não
+            # cancela a operação que a tela acabou de fazer. Marcar o savepoint
+            # preserva o estado da transação pai após um erro SQL capturado.
+            db_transaction.set_rollback(True)
+
+
+def _salvar_regra_e_auditar(request, regra_id):
+    """Fotografa, grava e audita uma edição sob o mesmo lock/transação."""
+    with db_transaction.atomic():
+        anterior = (
+            StatementRule.objects.select_for_update().filter(id=regra_id).first()
+            if regra_id else None
+        )
+        antes = _retrato_da_regra(anterior) if anterior else None
+        regra = regras.salvar(regra_id, request.POST)
+        _auditar_regra_best_effort(
+            request, 'statement_rule', regra.id, 'update' if regra_id else 'create',
+            old_values=antes, new_values=_retrato_da_regra(regra),
+        )
+        return regra
+
+
+def _alternar_ou_excluir_regra_e_auditar(request, regra_id, acao):
+    """Serializa a mudança e seu retrato de auditoria contra outras edições."""
+    with db_transaction.atomic():
+        regra = StatementRule.objects.select_for_update().filter(id=regra_id).first()
+        if regra is None:
+            raise ValueError(gettext("Regra não encontrada."))
+        if acao == 'alternar':
+            regra.active = not regra.active
+            regra.save(update_fields=["active", "updated_at"])
+            _auditar_regra_best_effort(request, 'statement_rule', regra.id, 'update', new_values={"active": regra.active})
+            return regra.active
+        if acao == 'excluir':
+            retrato = _retrato_da_regra(regra)
+            regra.delete()
+            _auditar_regra_best_effort(request, 'statement_rule', regra_id, 'delete', old_values=retrato)
+            return None
+
+
 def _regra_a_partir_da_linha(user, line_id) -> dict:
     """O formulário já preenchido com o que a linha diz: texto, instituição e sinal."""
     try:
@@ -578,15 +627,7 @@ def regras_view(request):
         regra_id = request.POST.get('regra_id') or None
         try:
             if acao == 'salvar':
-                antes = None
-                if regra_id:
-                    anterior = StatementRule.objects.filter(id=regra_id).first()
-                    antes = _retrato_da_regra(anterior) if anterior else None
-                regra = regras.salvar(regra_id, request.POST)
-                audit_action(
-                    request, 'statement_rule', regra.id, 'update' if regra_id else 'create',
-                    old_values=antes, new_values=_retrato_da_regra(regra),
-                )
+                regra = _salvar_regra_e_auditar(request, regra_id)
                 casam = regras.linhas_pendentes_da_regra(request.user, regra)
                 messages.success(request, ngettext(
                     "Regra salva. Ela decide %(n)s linha pendente agora.",
@@ -594,20 +635,13 @@ def regras_view(request):
                     casam,
                 ) % {"n": casam})
                 return redirect('bank_statements:regras')
-            regra = StatementRule.objects.filter(id=regra_id).first()
-            if regra is None:
-                raise ValueError(gettext("Regra não encontrada."))
             if acao == 'alternar':
-                regra.active = not regra.active
-                regra.save(update_fields=["active", "updated_at"])
-                audit_action(request, 'statement_rule', regra.id, 'update', new_values={"active": regra.active})
+                ativa = _alternar_ou_excluir_regra_e_auditar(request, regra_id, acao)
                 messages.success(
-                    request, gettext("Regra ativada.") if regra.active else gettext("Regra desativada.")
+                    request, gettext("Regra ativada.") if ativa else gettext("Regra desativada.")
                 )
             elif acao == 'excluir':
-                retrato = _retrato_da_regra(regra)
-                regra.delete()
-                audit_action(request, 'statement_rule', regra_id, 'delete', old_values=retrato)
+                _alternar_ou_excluir_regra_e_auditar(request, regra_id, acao)
                 messages.success(request, gettext("Regra excluída."))
             else:
                 raise ValueError(gettext("Ação inválida."))
