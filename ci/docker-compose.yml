@@ -13,7 +13,7 @@ services:
     security_opt: [no-new-privileges:true]
     tmpfs: [/tmp]
     volumes:
-      - ./workflows:/workflows:ro
+      - ../.github/workflows:/workflows:ro
 
   trivy:
     image: aquasec/trivy:0.75.0
