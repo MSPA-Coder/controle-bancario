@@ -93,7 +93,7 @@ jobs:
           # contêineres web e postgres-teste.
           chmod 0644 .secrets/*
       - name: Validar os workflows de entrega e navegador
-        run: docker compose -f .github/docker-compose.yml run --rm --no-deps workflow-lint
+        run: docker compose -f ci/docker-compose.yml run --rm --no-deps workflow-lint
       - name: Validar Compose
         run: docker compose config --quiet
       - name: Construir quality sem cache
@@ -165,7 +165,7 @@ jobs:
       # o socket do Docker e dar root na pratica, que foi exatamente o motivo
       # de o `autoheal` ter sido recusado no VPS. Nao vale reabrir aqui.
       #
-      # Imagem do Trivy fixada por versao exata (tag em `.github/docker-compose.yml`),
+      # Imagem do Trivy fixada por versao exata (tag em `ci/docker-compose.yml`),
       # nao por digest: o Dependabot a atualiza. As actions, essas sim, vao por SHA.
       #
       # `--ignore-unfixed` de proposito: CVE de pacote de sistema sem correcao
@@ -178,7 +178,7 @@ jobs:
           chmod 777 "$RUNNER_TEMP/trivy-cache"
           docker save mspa-postgres:17-alpine -o "$RUNNER_TEMP/postgres.tar"
           chmod 644 "$RUNNER_TEMP/postgres.tar"
-          docker compose -f .github/docker-compose.yml run --rm trivy \
+          docker compose -f ci/docker-compose.yml run --rm trivy \
             --cache-dir /tmp/trivy-cache \
             image --input /varredura/postgres.tar \
                   --scanners vuln \
@@ -196,7 +196,7 @@ jobs:
           # falhar por espaço no tmpfs, não por vulnerabilidade.
           mkdir -p "$RUNNER_TEMP/trivy-cache"
           chmod 777 "$RUNNER_TEMP/trivy-cache"
-          docker compose -f .github/docker-compose.yml run --rm trivy \
+          docker compose -f ci/docker-compose.yml run --rm trivy \
             --cache-dir /tmp/trivy-cache \
             image --input /varredura/imagem.tar \
                   --scanners vuln \

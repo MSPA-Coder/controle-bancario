@@ -406,6 +406,10 @@ def test_token_do_vinculo_recebe_so_as_contas_de_corretora(contas, monkeypatch, 
         owner=AccountOwner.objects.create(name="Outro titular"), institution=outra.institution,
         account_name="Corretora de outro titular", initial_balance_date=date(2026, 1, 1),
     )
+    # O vínculo recebe o catálogo inteiro, inclusive categorias sem lançamentos
+    # e as que as migrações já tiverem criado neste banco de teste.
+    CashFlowCategory.objects.create(category_name="Categoria sem lançamentos")
+    categorias_esperadas = list(CashFlowCategory.objects.order_by("id").values_list("category_name", flat=True))
     corpo = _snapshot_com(vinculo).json()
 
     por_recurso = {}
@@ -413,7 +417,7 @@ def test_token_do_vinculo_recebe_so_as_contas_de_corretora(contas, monkeypatch, 
         por_recurso.setdefault(item["resource"], []).append(item["payload"])
     assert [conta["name"] for conta in por_recurso["account"]] == ["Conta em dólar"]
     assert [entry["description"] for entry in por_recurso["cash_entry"]] == ["Dividendo de CGC na Avenue"]
-    assert [categoria["name"] for categoria in por_recurso["category"]] == ["Salário"]
+    assert [categoria["name"] for categoria in por_recurso["category"]] == categorias_esperadas
     assert "transfer" not in por_recurso
     assert corpo["scope"] == {"institution_type": "Corretora", "resources": ["account", "category", "cash_entry"]}
     assert corpo["coverage"]["account"] == {"state": "partial", "count": 1}
