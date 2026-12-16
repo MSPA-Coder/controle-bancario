@@ -14,6 +14,10 @@ updates:
         update-types: [minor, patch]
   - package-ecosystem: docker
     directory: "/"
+    # Atualize a imagem junto com tests/browser/package*.json no mesmo PR.
+    ignore:
+      - dependency-name: 'mcr.microsoft.com/playwright'
+        update-types: ['version-update:semver-major', 'version-update:semver-minor', 'version-update:semver-patch']
     schedule:
       interval: weekly
       timezone: America/Sao_Paulo
