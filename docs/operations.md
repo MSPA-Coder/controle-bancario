@@ -191,9 +191,7 @@ nascem na estação de desenvolvimento, seguem para o GitHub e chegam ao VPS por
 `~/deploy.sh bancario`. Não edite nem faça commit no servidor. O script de
 implantação recusa uma árvore suja.
 
-Publique com commit direto no `main` e `git push`, depois da verificação
-completa na máquina; não há PR nem espera de CI, que roda depois do push só
-como aviso. O deploy roda só quando o usuário mandar.
+Valide localmente, abra um PR e aguarde a CI passar antes do merge. O deploy roda só quando o usuário mandar.
 
 Configuração esperada em `.env.vps`:
 

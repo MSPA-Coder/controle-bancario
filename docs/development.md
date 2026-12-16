@@ -175,9 +175,7 @@ O que validar em cada tipo de mudança está na seção "Validação" do
 [`AGENTS.md`](../AGENTS.md).
 
 A CI valida o Compose, executa Ruff e pytest, audita as dependências Python,
-varre a imagem operacional e confere a fronteira de escrita do runtime. Ela
-roda depois de cada push só como aviso e não bloqueia nada; se falhar,
-investigue. Isso não substitui a validação manual do fluxo alterado nem um
+varre a imagem operacional e confere a fronteira de escrita do runtime. Aguarde a aprovação da CI no PR. Isso não substitui a validação manual do fluxo alterado nem um
 ensaio de restauração.
 
 ## Antes de alterar dados reais

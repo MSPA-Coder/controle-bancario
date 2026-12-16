@@ -1,6 +1,6 @@
 # .dropignore: o que o Dropbox NAO deve sincronizar se esta pasta entrar nele.
 # Sintaxe do .gitignore. O Dropbox nao le este arquivo: quem aplica e
-#   py -3 C:/Dev/VSCodeProjects/_manutencao/higiene/dropignore.py <pasta> --aplicar
+#   _manutencao/higiene/dropignore.py (veja o procedimento no README de higiene)
 # que grava a marca com.dropbox.ignored em cada item. Rode antes de mover a
 # pasta para o Dropbox (a marca vai junto na mudanca) e de novo depois de
 # recriar algum segredo solto. Detalhes em _manutencao/higiene/README.md.
@@ -54,3 +54,5 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 .claude/worktrees/
+
+.git/
