@@ -8,17 +8,18 @@ Em tarefas que cruzam repositórios, confira o guia de cada lado do contrato.
 Use a documentação do assunto e o código que implementa a regra para resolver
 divergências. Relatórios datados registram o estado observado naquela data.
 
-**Autorização.** Deploy, publicação, qualquer ação no VPS e exclusão de dados,
-volumes ou backups (inclusive `docker compose down -v`) exigem o sim do
-mantenedor. Decida os detalhes técnicos reversíveis dentro do pedido.
+**Autorização.** Deploy, publicação, alterações no VPS e exclusão de dados,
+volumes ou backups exigem autorização do mantenedor. Respeite o escopo já
+autorizado. Consultas de leitura pertinentes à tarefa e decisões técnicas
+reversíveis estão incluídas. Não exponha dados privados nas consultas.
 
-**Entrega.** Valide o bloco de trabalho pela seção “Validação”. O fluxo habitual
-é commit no `main` e push direto quando o repositório tem remoto autorizado.
-Respeite pedidos de revisão local e a distribuição definida pelo projeto.
-Preserve o histórico publicado, sem push forçado nem rebase do `main` publicado.
-Onde houver CI, ela informa o resultado após o push. Investigue falhas.
-Onde houver Dependabot, as propostas seguem por PR com
-merge manual. Informe o comando executado, o resultado e o que ficou sem validar.
+**Entrega.** Valide conforme a seção “Validação”. Em projetos com remoto,
+use branch temporária e PR para a main. Aguarde a CI aplicável passar antes
+do merge e remova a branch integrada. Dependabot segue por PR com revisão
+e merge manual. Preserve o histórico da main, sem push forçado ou rebase.
+Respeite pedidos de trabalho local. Informe comandos, resultados e pendências.
+A exceção de desenvolvimento contínuo vale apenas para o site Villa Rica,
+conforme o guia local. Deploy continua sujeito a autorização.
 
 **Dados e dependências.** Identifique a origem dos dados e o alvo da operação.
 Só trate como descartável o ambiente de teste identificado pelo projeto.
@@ -38,7 +39,7 @@ causa. Execute em sequência as verificações que recriam o mesmo banco ou serv
 use o procedimento de conferência e aplicação em
 `_manutencao/compartilhados/README.md`. No guia local, registre limites,
 armadilhas, comandos e decisões próprias. Uma decisão com alternativas cabe
-em ADR com a linha `Estado:`. O sincronizador limita a parte local a 900 palavras.
+em ADR com a linha `Estado:`. Acima de 900 palavras locais, revise a concisão.
 
 **Deploy no VPS1.** Com autorização específica, `~/deploy.sh <app>` atualiza
 o checkout por fast-forward e verifica `/health`. Sites estáticos usam o checkout
